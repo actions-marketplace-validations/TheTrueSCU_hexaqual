@@ -5,13 +5,13 @@ Notes/Architectural Intent:
     signatures and prevent direct instantiation of abstract classes.
 """
 
+import inspect
 from pathlib import Path
-
-import pytest
 
 from hexaqual.domain.governance import (
     CheckResult,
     CheckStatus,
+    GateInventoryReport,
     SanityCheckReport,
     SanityTarget,
 )
@@ -22,15 +22,15 @@ from hexaqual.ports.governance import (
 
 
 def test_tool_runner_port_is_abstract():
-    """Verify ToolRunnerPort cannot be instantiated directly."""
-    with pytest.raises(TypeError):
-        ToolRunnerPort()  # type: ignore[abstract]
+    """Verify ToolRunnerPort is an abstract interface."""
+    assert inspect.isabstract(ToolRunnerPort)
+    assert "run_ruff" in ToolRunnerPort.__abstractmethods__
 
 
 def test_governance_presenter_port_is_abstract():
-    """Verify GovernancePresenterPort cannot be instantiated directly."""
-    with pytest.raises(TypeError):
-        GovernancePresenterPort()  # type: ignore[abstract]
+    """Verify GovernancePresenterPort is an abstract interface."""
+    assert inspect.isabstract(GovernancePresenterPort)
+    assert "present_sanity_dashboard" in GovernancePresenterPort.__abstractmethods__
 
 
 def test_concrete_tool_runner_implementation():
@@ -106,9 +106,16 @@ def test_concrete_presenter_implementation():
         ) -> int:
             return 1 if errors else 0
 
+        def present_gate_inventory(
+            self,
+            report: GateInventoryReport,
+        ) -> int:
+            return report.exit_code
+
     presenter = DummyPresenter()
     report = SanityCheckReport(results=(), total_duration=0.0, exit_code=0)
     assert presenter.present_sanity_dashboard(report) == 0
     assert presenter.present_all_statements([]) == 0
     assert presenter.present_test_parity([], []) == 0
     assert presenter.present_architecture_parity([]) == 0
+    assert presenter.present_gate_inventory(GateInventoryReport(items=(), exit_code=0)) == 0

@@ -8,11 +8,14 @@ Notes/Architectural Intent:
 from __future__ import annotations
 
 import re
+from pathlib import Path
 
 from hexaqual.adapters.code_analysis.mutmut import classify_mutant_line
 from hexaqual.adapters.workspace import (
+    get_git_changed_files,
     get_package_directories,
     get_package_directory,
+    resolve_affected_packages,
 )
 from hexaqual.domain.testing import (
     AuditTestBoundariesCommand,
@@ -24,6 +27,7 @@ from hexaqual.domain.testing import (
     MutantCategory,
     MutantRecord,
     MutationAuditReport,
+    MutationEngine,
     MutationPackageSummary,
     RedundancyAuditReport,
     RunImpactedTestsCommand,
@@ -41,7 +45,7 @@ __all__ = [
 
 
 class RunMutationTestsHandler:
-    """Handler executing mutmut mutation testing across targeted or all packages."""
+    """Handler executing mutation testing across targeted or all packages."""
 
     def __init__(self, runner: TestingRunnerPort) -> None:
         """Initialize handler with TestingRunnerPort adapter.
@@ -60,23 +64,79 @@ class RunMutationTestsHandler:
         Returns:
             Exit code of mutation testing process.
         """
+
+        def _run_single(pkg_dir: Path) -> int:
+            return self._runner.run_mutation_testing(
+                package_dir=pkg_dir,
+                engine=command.engine,
+                reset_cache=command.reset_cache,
+                workers=command.workers,
+                numprocesses=command.numprocesses,
+                batch_size=command.batch_size,
+                report_file=command.report_file,
+                targets=command.targets,
+                operators=command.operators,
+                mutant_timeout=command.mutant_timeout,
+                prescan_workers=command.prescan_workers,
+                coverage_timeout=command.coverage_timeout,
+            )
+
         if command.package:
             pkg_dir = get_package_directory(command.package)
-            return self._runner.run_mutmut(pkg_dir, reset_cache=command.reset_cache)
+            return _run_single(pkg_dir)
+
+        if command.affected:
+            changed = get_git_changed_files()
+            affected_pkgs = resolve_affected_packages(
+                changed,
+                direct_only=command.direct_only,
+            )
+            if affected_pkgs is None:
+                targets = get_package_directories()
+            elif not affected_pkgs:
+                return 0
+            else:
+                targets = [get_package_directory(p) for p in sorted(affected_pkgs)]
+
+            target_arg: Path | list[Path] = targets[0] if len(targets) == 1 else targets
+            return self._runner.run_mutation_testing(
+                package_dir=target_arg,
+                engine=command.engine,
+                reset_cache=command.reset_cache,
+                workers=command.workers,
+                numprocesses=command.numprocesses,
+                batch_size=command.batch_size,
+                report_file=command.report_file,
+                targets=command.targets,
+                operators=command.operators,
+                mutant_timeout=command.mutant_timeout,
+                prescan_workers=command.prescan_workers,
+                coverage_timeout=command.coverage_timeout,
+            )
 
         if command.all_packages:
-            exit_code = 0
-            for pkg_dir in get_package_directories():
-                code = self._runner.run_mutmut(pkg_dir, reset_cache=command.reset_cache)
-                if code != 0:
-                    exit_code = code
-            return exit_code
+            targets = get_package_directories()
+            target_arg = targets[0] if len(targets) == 1 else targets
+            return self._runner.run_mutation_testing(
+                package_dir=target_arg,
+                engine=command.engine,
+                reset_cache=command.reset_cache,
+                workers=command.workers,
+                numprocesses=command.numprocesses,
+                batch_size=command.batch_size,
+                report_file=command.report_file,
+                targets=command.targets,
+                operators=command.operators,
+                mutant_timeout=command.mutant_timeout,
+                prescan_workers=command.prescan_workers,
+                coverage_timeout=command.coverage_timeout,
+            )
 
         return 0
 
 
 class InspectMutationCacheHandler:
-    """Handler inspecting and classifying surviving mutants in .mutmut-cache SQLite database."""
+    """Handler inspecting and classifying surviving mutants in mutation cache or report."""
 
     def __init__(self, runner: TestingRunnerPort) -> None:
         """Initialize handler with TestingRunnerPort adapter.
@@ -87,7 +147,7 @@ class InspectMutationCacheHandler:
         self._runner = runner
 
     def handle(self, command: InspectMutationCacheCommand) -> MutationAuditReport:
-        """Inspect and categorize surviving mutants from cache database.
+        """Inspect and categorize surviving mutants from cache database or report.
 
         Args:
             command: InspectMutationCacheCommand instance.
@@ -95,7 +155,23 @@ class InspectMutationCacheHandler:
         Returns:
             MutationAuditReport domain model.
         """
-        records = self._runner.read_mutmut_cache(command.cache_file, package_filter=command.package)
+        if command.report_file is not None:
+            target_path = command.report_file
+        elif command.engine == MutationEngine.GREMLINS or str(command.engine).lower() == "gremlins":
+            if command.package:
+                pkg_dir = get_package_directory(command.package)
+                target_path = pkg_dir / "coverage" / "gremlins" / "gremlins.json"
+            else:
+                target_path = Path("coverage/gremlins/gremlins.json")
+        else:
+            target_path = command.cache_file
+
+        records = self._runner.read_mutation_records(
+            path=target_path,
+            engine=command.engine,
+            package_filter=command.package,
+        )
+
         if not records:
             return MutationAuditReport(summaries=(), actionable_mutants=())
 
@@ -103,9 +179,11 @@ class InspectMutationCacheHandler:
         actionable_mutants: list[MutantRecord] = []
 
         for rec in records:
-            fname = rec["filename"]
-            line_str = rec["line"]
-            m_id = rec["id"]
+            fname = str(rec["filename"])
+            line_str = str(rec["line"])
+            m_id = str(rec["id"])
+            raw_line_no = rec.get("line_number", 1)
+            line_no = raw_line_no if isinstance(raw_line_no, int) else 1
 
             match = re.search(r"packages/([^/]+)/", fname)
             pkg = match.group(1) if match else "hexastack"
@@ -126,14 +204,14 @@ class InspectMutationCacheHandler:
                 covering_tests: tuple[str, ...] = ()
                 if command.correlate_coverage and command.coverage_file:
                     covering_tests = tuple(
-                        self._runner.get_tests_covering_line(fname, 1, command.coverage_file)
+                        self._runner.get_tests_covering_line(fname, line_no, command.coverage_file)
                     )
 
                 actionable_mutants.append(
                     MutantRecord(
                         id=m_id,
                         filename=fname,
-                        line_number=1,
+                        line_number=line_no,
                         line_content=line_str.strip(),
                         category=cat,
                         rationale=rationale,

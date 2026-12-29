@@ -22,6 +22,18 @@ from hexaqual.ports.governance import (
     GovernancePresenterPort,
     ToolRunnerPort,
 )
+from hexaqual.ports.hooks import (
+    GitHooksPort,
+    HooksPresenterPort,
+)
+from hexaqual.ports.iac import (
+    IacAuditorPort,
+    IacPresenterPort,
+)
+from hexaqual.ports.openssf import (
+    OpenSsfBadgePort,
+    OpenSsfScorecardPort,
+)
 from hexaqual.ports.publishers import (
     ArticlePublisherPort,
     PackagePublisherPort,
@@ -49,9 +61,15 @@ __all__ = [
     "DependencyAuditorPort",
     "DependencyPresenterPort",
     "GeneratorPresenterPort",
+    "GitHooksPort",
     "GitHubApiPort",
     "GitHubPresenterPort",
     "GovernancePresenterPort",
+    "HooksPresenterPort",
+    "IacAuditorPort",
+    "IacPresenterPort",
+    "OpenSsfBadgePort",
+    "OpenSsfScorecardPort",
     "PackagePublisherPort",
     "PyPiClientPort",
     "PyPiPresenterPort",

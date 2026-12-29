@@ -38,7 +38,25 @@ from hexaqual.cli.gh import (
     gh_repo,
     gh_security,
 )
+from hexaqual.cli.hooks import (
+    hooks_app,
+    hooks_check,
+    hooks_commit_msg,
+    hooks_install,
+    hooks_uninstall,
+)
+from hexaqual.cli.iac import (
+    iac_app,
+    iac_check,
+    iac_discover,
+    iac_fmt,
+)
 from hexaqual.cli.mutate import mutate_app, mutate_inspect, mutate_run
+from hexaqual.cli.openssf import (
+    openssf_app,
+    openssf_audit,
+    openssf_propose,
+)
 from hexaqual.cli.parity import parity_app, parity_extras, parity_test
 from hexaqual.cli.refactor import (
     refactor_alphabetize,
@@ -59,12 +77,18 @@ from hexaqual.cli.statements import statements_app, statements_check, statements
 from hexaqual.cli.test import (
     test_app,
     test_archon,
+    test_bench,
     test_boundary,
     test_fuzz,
     test_impact,
     test_redundancy,
     test_run,
     test_snapshot,
+)
+from hexaqual.cli.workflows import (
+    workflows_app,
+    workflows_check,
+    workflows_test,
 )
 
 __all__ = [
@@ -91,9 +115,21 @@ __all__ = [
     "gh_pr",
     "gh_repo",
     "gh_security",
+    "hooks_app",
+    "hooks_check",
+    "hooks_commit_msg",
+    "hooks_install",
+    "hooks_uninstall",
+    "iac_app",
+    "iac_check",
+    "iac_discover",
+    "iac_fmt",
     "mutate_app",
     "mutate_inspect",
     "mutate_run",
+    "openssf_app",
+    "openssf_audit",
+    "openssf_propose",
     "parity_app",
     "parity_extras",
     "parity_test",
@@ -114,6 +150,7 @@ __all__ = [
     "statements_fix",
     "test_app",
     "test_archon",
+    "test_bench",
     "test_boundary",
     "test_fuzz",
     "test_impact",
@@ -121,6 +158,9 @@ __all__ = [
     "test_run",
     "test_snapshot",
     "version",
+    "workflows_app",
+    "workflows_check",
+    "workflows_test",
 ]
 
 app = typer.Typer(
@@ -141,10 +181,14 @@ app.add_typer(parity_app)
 app.add_typer(test_app)
 app.add_typer(deps_app)
 app.add_typer(mutate_app)
+app.add_typer(openssf_app)
 app.add_typer(release_app)
 app.add_typer(gh_app)
 app.add_typer(docs_app)
 app.add_typer(refactor_app)
+app.add_typer(hooks_app)
+app.add_typer(iac_app)
+app.add_typer(workflows_app)
 
 
 @app.command()

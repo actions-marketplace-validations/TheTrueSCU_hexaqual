@@ -16,6 +16,9 @@ class DummyGitHubAdapter:
     def get_review_threads(self, pr_number: int):
         pass
 
+    def resolve_review_thread(self, thread_id: str):
+        pass
+
     def get_code_scanning_alerts(self, ref=None, state="open"):
         pass
 
@@ -26,6 +29,12 @@ class DummyGitHubAdapter:
         pass
 
     def get_workflow_runs(self, branch=None, limit=5):
+        pass
+
+    def list_labels(self, owner=None, repo=None):
+        pass
+
+    def ensure_label(self, label, owner=None, repo=None):
         pass
 
 
@@ -43,6 +52,9 @@ class DummyGitHubPresenter(GitHubPresenterPort):
         return 0
 
     def present_code_scanning(self, report):
+        return 0
+
+    def present_label_sync(self, report):
         return 0
 
 

@@ -13,6 +13,7 @@ from hexaqual.adapters.workspace import (
     get_canonical_scripts,
     get_downstream_dependents,
     get_example_directory,
+    get_git_changed_files,
     get_package_dependencies,
     get_package_directories,
     get_package_directory,
@@ -188,6 +189,17 @@ def test_resolve_affected_packages(tmp_path: Path) -> None:
 
     # 3. .github impacts all (None)
     assert resolve_affected_packages([".github/workflows/ci.yml"], repo_root=tmp_path) is None
+
+    # direct_only ignores root files and .github
+    assert (
+        resolve_affected_packages(["pyproject.toml"], repo_root=tmp_path, direct_only=True) == set()
+    )
+    assert (
+        resolve_affected_packages(
+            [".github/workflows/ci.yml"], repo_root=tmp_path, direct_only=True
+        )
+        == set()
+    )
 
     # 4. examples directory changes do NOT impact packages
     assert (
@@ -409,6 +421,32 @@ def test_resolve_affected_packages_detailed(tmp_path: Path) -> None:
     )
     assert aff3 == {"core"}
 
+    # 4. direct_only=True ignores downstream dependents
+    aff4 = resolve_affected_packages(
+        ["packages/hexastack_core/src/hexastack_core/mod.py"],
+        repo_root=tmp_path,
+        direct_only=True,
+    )
+    assert aff4 == {"core"}
+
+    aff5 = resolve_affected_packages(
+        ["packages/hexastack_core/pyproject.toml"],
+        repo_root=tmp_path,
+        direct_only=True,
+    )
+    assert aff5 == {"core"}
+
+    # 5. Non-code files in package directory
+    aff6 = resolve_affected_packages(
+        ["packages/hexastack_core/README.md"],
+        repo_root=tmp_path,
+    )
+    assert aff6 == set()
+
+    # 6. Bare packages dir and path outside repo root
+    assert resolve_affected_packages(["packages"], repo_root=tmp_path) == set()
+    assert resolve_affected_packages(["/var/outside/path.py"], repo_root=tmp_path) == set()
+
 
 def test_local_workspace_adapter(tmp_path: Path) -> None:
     """Verify LocalWorkspaceAdapter delegates to module-level functions."""
@@ -492,3 +530,50 @@ def test_package_module_dir_and_fallback(tmp_path: Path) -> None:
     pkgs.mkdir()
     fallback = get_package_directory("non_existent_pkg", tmp_path)
     assert fallback == pkgs / "non_existent_pkg"
+
+
+def test_get_git_changed_files_success(tmp_path: Path) -> None:
+    """Verify get_git_changed_files returns modified files from git diff."""
+    from unittest.mock import MagicMock
+
+    mock_res = MagicMock()
+    mock_res.stdout = "packages/core/src/model.py\npackages/cqrs/src/bus.py\n"
+    with patch("subprocess.run", return_value=mock_res) as mock_run:
+        files = get_git_changed_files(base_ref="origin/main", repo_root=tmp_path)
+        expected = ["packages/core/src/model.py", "packages/cqrs/src/bus.py"]
+        assert files == expected
+        mock_run.assert_called_once_with(
+            ["git", "diff", "--name-only", "origin/main...HEAD"],
+            capture_output=True,
+            text=True,
+            check=True,
+            cwd=str(tmp_path),
+        )
+
+
+def test_get_git_changed_files_fallback_to_head(tmp_path: Path) -> None:
+    """Verify get_git_changed_files falls back to diff against HEAD when base_ref fails."""
+    import subprocess
+    from unittest.mock import MagicMock
+
+    mock_fallback = MagicMock()
+    mock_fallback.stdout = "packages/core/src/model.py\n"
+
+    def side_effect(cmd, **kwargs):
+        if "origin/main...HEAD" in cmd:
+            raise subprocess.CalledProcessError(1, cmd)
+        return mock_fallback
+
+    with patch("subprocess.run", side_effect=side_effect):
+        files = get_git_changed_files(base_ref="origin/main", repo_root=tmp_path)
+        expected = ["packages/core/src/model.py"]
+        assert files == expected
+
+
+def test_get_git_changed_files_error_fallback(tmp_path: Path) -> None:
+    """Verify get_git_changed_files returns empty list if all diff commands fail."""
+    import subprocess
+
+    with patch("subprocess.run", side_effect=subprocess.CalledProcessError(1, ["git"])):
+        files = get_git_changed_files(base_ref="origin/main", repo_root=tmp_path)
+        assert files == []

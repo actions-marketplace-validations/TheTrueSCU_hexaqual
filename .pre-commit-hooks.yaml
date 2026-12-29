@@ -1,7 +1,7 @@
 - id: hexaqual-sanity
   name: hexaqual sanity check
   description: Fast scoped sanity check runner (Ruff, Ty, Complexipy, __all__, test parity, deptry)
-  entry: uv run hexaqual sanity -a --skip-tests
+  entry: uv run hexaqual sanity -a --skip-tests --skip-diagrams
   language: system
   pass_filenames: false
 
@@ -25,6 +25,22 @@
   entry: uv run hexaqual statements check
   language: system
   pass_filenames: false
+
+- id: hexaqual-domain-any
+  name: hexaqual domain/ports Any gate
+  description: Disallow bare Any annotations in domain/ and ports/ modules
+  entry: uv run hexaqual statements check-any
+  language: system
+  files: /(domain|ports)/.*\.py$
+  pass_filenames: true
+
+- id: hexaqual-file-size
+  name: hexaqual src/ file-size gate
+  description: Enforce max-lines modularity ceiling for src/ Python modules with conflict-checked overrides
+  entry: uv run hexaqual statements check-file-size
+  language: system
+  files: src/.*\.py$
+  pass_filenames: true
 
 - id: hexaqual-linter
   name: hexaqual hexagonal import boundaries
@@ -71,5 +87,63 @@
   description: Ensure shared .agents rules, workflows, and skills are in sync with hexaqual
   entry: uv run hexaqual agents check
   language: system
-  files: ^(\.agents/|pyproject\.toml|uv\.lock)$
+  files: ^(\.agents/.*|pyproject\.toml|uv\.lock)$
   pass_filenames: false
+
+- id: hexaqual-agents-sync
+  name: hexaqual agent assets auto-sync
+  description: Automatically re-synchronize shared .agents rules, workflows, and skills after pull/merge/checkout
+  entry: uv run hexaqual agents sync
+  language: system
+  stages: [post-merge, post-checkout]
+  always_run: true
+  pass_filenames: false
+
+- id: hexaqual-commit-msg
+  name: hexaqual commit message integrity
+  description: Validate Conventional Commits format and OpenSSF DCO sign-off trailer
+  entry: uv run hexaqual hooks commit-msg
+  language: system
+  stages: [commit-msg]
+  pass_filenames: true
+
+- id: hexaqual-pre-push
+  name: hexaqual pre-push sanity gate
+  description: Fast repository sanity validation before pushing commits to remote
+  entry: uv run hexaqual sanity -a --skip-tests --skip-diagrams
+  language: system
+  stages: [pre-push]
+  always_run: true
+  pass_filenames: false
+
+- id: hexaqual-pre-push-tests
+  name: hexaqual pre-push affected unit tests
+  description: Multi-core parallel execution of affected unit tests before pushing to remote
+  entry: uv run hexaqual test run -A -U -n auto
+  language: system
+  stages: [pre-push]
+  always_run: true
+  pass_filenames: false
+
+- id: hexaqual-openssf-check
+  name: hexaqual openssf badge check
+  description: Verify OpenSSF Best Practices badge compliance against required tier
+  entry: uv run hexaqual openssf check
+  language: system
+  pass_filenames: false
+
+- id: hexaqual-iac
+  name: hexaqual IaC lint & security gate
+  description: Auto-detecting IaC formatting, linting, and misconfiguration scan (OpenTofu/Terraform, Docker, K8s, Shell)
+  entry: uv run hexaqual iac check
+  language: system
+  files: (\.tf|\.tfvars|\.hcl|Dockerfile.*|\.dockerfile|\.sh|\.bash|Chart\.yaml|values\.yaml)$
+  pass_filenames: false
+
+- id: hexaqual-workflows
+  name: hexaqual GitHub Actions workflow lint (actionlint)
+  description: Validate GitHub Actions workflows and composite actions via actionlint + shellcheck
+  entry: uv run hexaqual workflows check
+  language: system
+  files: ^(\.github/workflows/.*\.ya?ml|\.github/actions/.*/action\.ya?ml|action\.ya?ml)$
+  pass_filenames: true

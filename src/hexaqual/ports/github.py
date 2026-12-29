@@ -8,13 +8,15 @@ Notes/Architectural Intent:
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from typing import Any, Protocol, runtime_checkable
+from typing import Protocol, runtime_checkable
 
 from hexaqual.domain.github import (
     CheckRunFinding,
     ChecksReport,
     CodeScanningReport,
     ExaminePrReport,
+    LabelSpec,
+    LabelSyncReport,
     PrSummary,
     RepoStatus,
     ReviewThread,
@@ -77,6 +79,16 @@ class GitHubApiPort(Protocol):
             List of ReviewThread models.
         """
 
+    def resolve_review_thread(self, thread_id: str) -> bool:
+        """Resolve a review discussion thread via GitHub GraphQL mutation.
+
+        Args:
+            thread_id: GitHub GraphQL node ID of the review thread.
+
+        Returns:
+            True if resolved successfully, False otherwise.
+        """
+
     def get_code_scanning_alerts(
         self,
         ref: str | None = None,
@@ -116,7 +128,7 @@ class GitHubApiPort(Protocol):
         self,
         branch: str | None = None,
         limit: int = 5,
-    ) -> list[dict[str, Any]]:
+    ) -> list[dict[str, object]]:
         """Fetch recent workflow runs for a branch.
 
         Args:
@@ -125,6 +137,38 @@ class GitHubApiPort(Protocol):
 
         Returns:
             List of workflow run summary dictionaries.
+        """
+
+    def list_labels(
+        self,
+        owner: str | None = None,
+        repo: str | None = None,
+    ) -> list[LabelSpec]:
+        """List existing labels on the target GitHub repository.
+
+        Args:
+            owner: Optional repository owner override.
+            repo: Optional repository name override.
+
+        Returns:
+            List of LabelSpec models currently defined on the repository.
+        """
+
+    def ensure_label(
+        self,
+        label: LabelSpec,
+        owner: str | None = None,
+        repo: str | None = None,
+    ) -> str:
+        """Create or update a repository label idempotently.
+
+        Args:
+            label: Desired LabelSpec definition.
+            owner: Optional repository owner override.
+            repo: Optional repository name override.
+
+        Returns:
+            Status string: ``'created'``, ``'updated'``, or ``'unchanged'``.
         """
 
 
@@ -181,6 +225,17 @@ class GitHubPresenterPort(ABC):
 
         Args:
             report: CodeScanningReport domain model.
+
+        Returns:
+            Exit code (0 for success).
+        """
+
+    @abstractmethod
+    def present_label_sync(self, report: LabelSyncReport) -> int:
+        """Render repository label synchronization results.
+
+        Args:
+            report: LabelSyncReport domain model.
 
         Returns:
             Exit code (0 for success).

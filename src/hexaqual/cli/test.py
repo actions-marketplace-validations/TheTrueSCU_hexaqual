@@ -7,14 +7,28 @@ Notes/Architectural Intent:
 
 from __future__ import annotations
 
+import os
+from pathlib import Path
+
 import typer
+
+from hexaqual.cli.test_plan import (
+    test_durations_app,
+    test_durations_merge,
+    test_plan,
+)
 
 __all__ = [
     "test_app",
     "test_archon",
+    "test_bench",
+    "test_benchmark_report",
     "test_boundary",
+    "test_durations_app",
+    "test_durations_merge",
     "test_fuzz",
     "test_impact",
+    "test_plan",
     "test_redundancy",
     "test_run",
     "test_snapshot",
@@ -25,6 +39,71 @@ test_app = typer.Typer(
     help="Test execution, coverage audits, and architecture verification.",
     no_args_is_help=True,
 )
+test_app.command("plan")(test_plan)
+test_app.add_typer(test_durations_app, name="durations")
+
+
+def _append_cluster_args(
+    argv: list[str],
+    cluster: str,
+    cluster_url: str,
+    cluster_user: str,
+    cluster_token: str | None,
+    cluster_elevate: bool,
+) -> None:
+    """Validate and append cluster distribution arguments to argv."""
+    cluster_norm = cluster.lower()
+    if cluster_norm not in ("local", "hexaqueue"):
+        raise typer.BadParameter(
+            f"Invalid --cluster '{cluster}'. Supported values are 'local' or 'hexaqueue'."
+        )
+    if cluster_norm != "local":
+        argv.extend(["--cluster", cluster_norm])
+        argv.extend(["--cluster-url", cluster_url])
+        argv.extend(["--cluster-user", cluster_user])
+        if cluster_token:
+            argv.extend(["--cluster-token", cluster_token])
+        if cluster_elevate:
+            argv.append("--cluster-elevate")
+
+
+def _build_bench_argv(
+    package: list[str] | None,
+    example: list[str] | None,
+    all_packages: bool,
+    affected: bool,
+    save: str | None,
+    compare: bool,
+    json_path: str | None,
+    min_rounds: int | None,
+    smoke: bool,
+    allow_empty: bool,
+) -> list[str]:
+    """Construct benchmark argv flags for pytest runner adapter."""
+    argv: list[str] = ["--bench"]
+    if package:
+        for p in package:
+            argv.extend(["-p", p])
+    if example:
+        for e in example:
+            argv.extend(["-e", e])
+    if all_packages:
+        argv.append("-a")
+    if affected:
+        argv.append("-A")
+    if save:
+        argv.extend(["--benchmark-save", save])
+    if compare:
+        argv.append("--benchmark-compare")
+    if json_path:
+        argv.extend(["--benchmark-json", json_path])
+    if min_rounds:
+        argv.extend(["--benchmark-min-rounds", str(min_rounds)])
+    if smoke:
+        argv.append("--smoke")
+    if allow_empty:
+        argv.append("--allow-empty")
+    return argv
 
 
 @test_app.command(
@@ -46,6 +125,46 @@ def test_run(
     with_context: bool = typer.Option(
         False, "--with-context", help="Capture test context in coverage."
     ),
+    cluster: str = typer.Option(
+        "local",
+        "--cluster",
+        help="Execution target cluster ('local' or 'hexaqueue').",
+    ),
+    cluster_url: str = typer.Option(
+        "http://localhost:8000",
+        "--cluster-url",
+        envvar="HEXAQUEUE_URL",
+        help="Hexaqueue cluster REST endpoint URL.",
+    ),
+    cluster_token: str | None = typer.Option(
+        None,
+        "--cluster-token",
+        envvar="HEXAQUEUE_TOKEN",
+        help="Authentication bearer token for Hexaqueue cluster.",
+    ),
+    cluster_user: str = typer.Option(
+        "default",
+        "--cluster-user",
+        envvar="HEXAQUEUE_USER",
+        help="Submitting user identity for Hexaqueue cluster.",
+    ),
+    cluster_elevate: bool = typer.Option(
+        False,
+        "--cluster-elevate",
+        help="Assert administrative elevation on Hexaqueue cluster.",
+    ),
+    profile: str | None = typer.Option(
+        None,
+        "--profile",
+        "--hq-profile",
+        envvar="HEXAQUEUE_PROFILE",
+        help="Named execution profile (reads [tool.hexaqueue] for defaults/fallback).",
+    ),
+    allow_empty: bool = typer.Option(
+        False,
+        "--allow-empty",
+        help="Permit test runs with 0 collected tests (exercise gate override).",
+    ),
 ) -> None:
     """Run pytest suite with dynamic worker allocation and coverage.
 
@@ -58,6 +177,13 @@ def test_run(
         unit: Whether to restrict execution to unit tests.
         properties: Whether to restrict execution to property tests.
         with_context: Whether to capture test context in coverage.
+        cluster: Execution target cluster ('local' or 'hexaqueue').
+        cluster_url: Hexaqueue cluster REST endpoint URL.
+        cluster_token: Authentication bearer token for Hexaqueue cluster.
+        cluster_user: Submitting user identity for Hexaqueue cluster.
+        cluster_elevate: Assert administrative elevation on Hexaqueue cluster.
+        profile: Named execution profile (reads [tool.hexaqueue] for defaults/fallback).
+        allow_empty: Whether to permit test runs with 0 collected tests.
 
     Raises:
         typer.Exit: If tests fail.
@@ -65,6 +191,7 @@ def test_run(
     Notes/Architectural Intent:
         Driving adapter delegating to pytest runner adapter and forwarding
         any additional unknown options or flags directly to pytest.
+        Supports distributing test execution to a remote Hexaqueue cluster.
     """
     from hexaqual.adapters.code_analysis.pytest_runner import run_main
 
@@ -85,6 +212,142 @@ def test_run(
         argv.append("-P")
     if with_context:
         argv.append("--with-context")
+    if allow_empty:
+        argv.append("--allow-empty")
+    if profile:
+        argv.extend(["--profile", profile])
+    _append_cluster_args(
+        argv=argv,
+        cluster=cluster,
+        cluster_url=cluster_url,
+        cluster_user=cluster_user,
+        cluster_token=cluster_token,
+        cluster_elevate=cluster_elevate,
+    )
+    if ctx.args:
+        argv.extend(ctx.args)
+    exit_code = run_main(argv) or 0
+    if exit_code != 0:
+        raise typer.Exit(code=exit_code)
+
+
+@test_app.command(
+    "bench",
+    context_settings={"allow_extra_args": True, "ignore_unknown_options": True},
+)
+def test_bench(
+    ctx: typer.Context,
+    package: list[str] | None = typer.Option(None, "-p", "--package", help="Target package(s)."),
+    example: list[str] | None = typer.Option(
+        None, "-e", "--example", help="Target example project(s)."
+    ),
+    all_packages: bool = typer.Option(
+        False, "-a", "--all", help="Run benchmarks across all workspace packages."
+    ),
+    affected: bool = typer.Option(
+        False, "-A", "--affected", help="Run benchmarks only for affected packages."
+    ),
+    save: str | None = typer.Option(
+        None, "--save", help="Save benchmark results with given name tag under .benchmarks/."
+    ),
+    compare: bool = typer.Option(
+        False, "--compare", help="Compare against latest saved benchmark baseline."
+    ),
+    json_path: str | None = typer.Option(
+        None, "--json", help="Export benchmark results to JSON file path."
+    ),
+    min_rounds: int | None = typer.Option(
+        None, "--min-rounds", help="Minimum number of benchmark rounds per test."
+    ),
+    smoke: bool = typer.Option(
+        False,
+        "--smoke",
+        help="Smoke mode: disable measurement cycles and run each benchmark once (for CI PR checks).",
+    ),
+    cluster: str = typer.Option(
+        "local",
+        "--cluster",
+        help="Execution target cluster ('local' or 'hexaqueue').",
+    ),
+    cluster_url: str = typer.Option(
+        "http://localhost:8000",
+        "--cluster-url",
+        envvar="HEXAQUEUE_URL",
+        help="Hexaqueue cluster REST endpoint URL.",
+    ),
+    cluster_token: str | None = typer.Option(
+        None,
+        "--cluster-token",
+        envvar="HEXAQUEUE_TOKEN",
+        help="Authentication bearer token for Hexaqueue cluster.",
+    ),
+    cluster_user: str = typer.Option(
+        "default",
+        "--cluster-user",
+        envvar="HEXAQUEUE_USER",
+        help="Submitting user identity for Hexaqueue cluster.",
+    ),
+    cluster_elevate: bool = typer.Option(
+        False,
+        "--cluster-elevate",
+        help="Assert administrative elevation on Hexaqueue cluster.",
+    ),
+    allow_empty: bool = typer.Option(
+        False,
+        "--allow-empty",
+        help="Permit benchmark runs with 0 collected benchmarks (exercise gate override).",
+    ),
+) -> None:
+    """Execute microbenchmarks via pytest-benchmark with zero coverage instrumentation overhead.
+
+    Args:
+        ctx: Command execution context capturing extra CLI options.
+        package: Optional sequence of target package names.
+        example: Optional sequence of target example project names.
+        all_packages: Whether to run benchmarks across all packages unconditionally.
+        affected: Whether to run only benchmarks in packages affected by git diff.
+        save: Tag name under which to persist benchmark baseline.
+        compare: Whether to compare benchmark timings against latest saved baseline.
+        json_path: Optional JSON path to export benchmark results.
+        min_rounds: Minimum number of benchmark iterations per test case.
+        smoke: Whether to disable timing measurement cycles (running once as correctness check).
+        cluster: Execution target cluster ('local' or 'hexaqueue').
+        cluster_url: Hexaqueue cluster REST endpoint URL.
+        cluster_token: Authentication bearer token for Hexaqueue cluster.
+        cluster_user: Submitting user identity for Hexaqueue cluster.
+        cluster_elevate: Assert administrative elevation on Hexaqueue cluster.
+        allow_empty: Whether to permit benchmark runs with 0 collected benchmarks.
+
+    Raises:
+        typer.Exit: If benchmarks fail or regression thresholds are breached.
+
+    Notes/Architectural Intent:
+        Driving adapter dispatching to pytest runner with `--bench` and `--no-cov`.
+        Ensures that coverage instrumentation overhead does not distort microsecond
+        architectural latency benchmarks, and supports baseline diffing and CI smoke runs.
+    """
+    from hexaqual.adapters.code_analysis.pytest_runner import run_main
+
+    argv = _build_bench_argv(
+        package=package,
+        example=example,
+        all_packages=all_packages,
+        affected=affected,
+        save=save,
+        compare=compare,
+        json_path=json_path,
+        min_rounds=min_rounds,
+        smoke=smoke,
+        allow_empty=allow_empty,
+    )
+    _append_cluster_args(
+        argv=argv,
+        cluster=cluster,
+        cluster_url=cluster_url,
+        cluster_user=cluster_user,
+        cluster_token=cluster_token,
+        cluster_elevate=cluster_elevate,
+    )
     if ctx.args:
         argv.extend(ctx.args)
     exit_code = run_main(argv) or 0
@@ -251,8 +514,6 @@ def test_snapshot(
     Notes/Architectural Intent:
         Driving adapter dispatching UpdateInlineSnapshotsCommand across packages.
     """
-    from pathlib import Path
-
     from hexaqual.adapters.presenters.analysis import create_analysis_presenter
     from hexaqual.adapters.workspace import (
         get_package_directories,
@@ -317,3 +578,90 @@ def test_archon(
     exit_code = presenter.present_archon(report)
     if exit_code != 0:
         raise typer.Exit(code=exit_code)
+
+
+@test_app.command("benchmark-report")
+def test_benchmark_report(
+    results_file: str = typer.Option(
+        "benchmark_results.json",
+        "-r",
+        "--results",
+        help="Path to pytest-benchmark JSON output.",
+    ),
+    history_file: str = typer.Option(
+        ".benchmarks_history/history.json",
+        "-H",
+        "--history",
+        help="Path to JSON history tracking file.",
+    ),
+    summary: bool = typer.Option(
+        False, "-s", "--summary", help="Append report directly to $GITHUB_STEP_SUMMARY."
+    ),
+    max_history: int = typer.Option(
+        10, "--max-history", help="Maximum historical benchmark runs to retain."
+    ),
+    commit_sha: str | None = typer.Option(None, "--commit", help="Explicit Git commit hash label."),
+    run_id: str | None = typer.Option(None, "--run-id", help="Explicit CI run identifier."),
+) -> None:
+    """Transform pytest-benchmark JSON into Markdown summary and historical Mermaid line charts.
+
+    Args:
+        results_file: Path to pytest-benchmark JSON output file.
+        history_file: Path to persistent history JSON file.
+        summary: Whether to append markdown report to $GITHUB_STEP_SUMMARY.
+        max_history: Maximum historical records to retain.
+        commit_sha: Optional Git commit hash.
+        run_id: Optional CI run identifier.
+
+    Raises:
+        typer.Exit: If results file cannot be read or parsed.
+
+    Notes/Architectural Intent:
+        Driving adapter evaluating benchmark shift against historical baselines,
+        generating rich Markdown tables and Mermaid `xychart-beta` line charts for CI step summaries.
+    """
+    from rich.console import Console
+
+    from hexaqual.adapters.code_analysis.benchmark_report import (
+        generate_benchmark_markdown,
+        load_benchmark_results,
+        load_or_update_history,
+    )
+
+    console = Console()
+    res_path = Path(results_file)
+    if not res_path.exists():
+        console.print(f"[bold red]❌ Benchmark results file not found:[/bold red] {results_file}")
+        raise typer.Exit(code=1)
+
+    try:
+        metrics = load_benchmark_results(res_path)
+    except Exception as exc:
+        console.print(f"[bold red]❌ Failed to parse benchmark results:[/bold red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    if not metrics:
+        console.print("[yellow]⚠ No benchmark records found in results file.[/yellow]")
+        return
+
+    hist_path = Path(history_file)
+    hist_data, comparisons = load_or_update_history(
+        history_path=hist_path,
+        current_metrics=metrics,
+        commit_sha=commit_sha or os.environ.get("GITHUB_SHA"),
+        run_id=run_id or os.environ.get("GITHUB_RUN_ID"),
+        max_history=max_history,
+    )
+
+    markdown = generate_benchmark_markdown(
+        comparisons=comparisons,
+        history_runs=hist_data.get("runs", []),
+    )
+    console.print(markdown)
+
+    if summary:
+        summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+        if summary_path:
+            with open(summary_path, "a", encoding="utf-8") as f:
+                f.write(f"\n{markdown}\n")
+            console.print(f"[green]✓ Benchmark report appended to {summary_path}[/green]")

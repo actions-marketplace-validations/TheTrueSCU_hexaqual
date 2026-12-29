@@ -1,23 +1,24 @@
 [project]
 name = "hexaqual"
-version = "0.6.0"
+version = "0.21.0"
 description = "Universal Python quality gates, architectural boundary enforcement, and release engineering toolchain."
 readme = "README.md"
 license = "Apache-2.0"
 authors = [
     { name = "Richard West", email = "dopplereffect.us@gmail.com" }
 ]
-requires-python = ">=3.13"
+requires-python = ">=3.12"
 dependencies = [
     "complexipy>=7.0.1",
     "coverage>=7.6.0",
     "deptry>=0.23.0",
-    "hexaflow>=0.3.0",
+    "hexaflow>=0.5.2",
     "httpx>=0.28.0",
     "import-linter>=2.13",
     "inline-snapshot>=0.35.4",
     "libcst>=1.9.0",
     "pydantic>=2.10.0",
+    "pytest>=8.0.0",
     "pytest-archon>=0.0.7",
     "pyyaml>=6.0.0",
     "rich>=13.9.0",
@@ -29,14 +30,27 @@ classifiers = [
     "Intended Audience :: Developers",
     "License :: OSI Approved :: Apache Software License",
     "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
     "Topic :: Software Development :: Quality Assurance",
     "Topic :: Software Development :: Testing",
 ]
 
 [project.optional-dependencies]
+bench = [
+    "pytest-benchmark>=5.1.0",
+]
+cluster = [
+    "pytest-hexaqueue>=0.9.1",
+]
 diagrams = [
     "pydeps>=3.0.7",
+]
+gremlins = [
+    "pytest-gremlins>=1.14.3",
+    "pytest-xdist>=3.6.0",
 ]
 mutmut = [
     "mutmut<4",
@@ -45,7 +59,7 @@ rope = [
     "rope>=1.14.0",
 ]
 all = [
-    "hexaqual[diagrams,mutmut,rope]",
+    "hexaqual[bench,cluster,diagrams,gremlins,mutmut,rope]",
 ]
 
 [project.urls]
@@ -60,10 +74,16 @@ build-backend = "hatchling.build"
 [dependency-groups]
 dev = [
     "hypothesis>=6.168.0",
+    "pip-audit>=2.10.1",
+    "playwright>=1.50.0",
     "pre-commit>=4.6.2",
     "pytest>=9.1.1",
     "pytest-asyncio>=1.4.0",
+    "pytest-benchmark>=5.1.0",
     "pytest-cov>=7.1.0",
+    "pytest-gremlins>=1.14.3",
+    "pytest-playwright>=0.7.0",
+    "pytest-xdist>=3.8.0",
     "ruff>=0.16.2",
     "ty>=0.0.75",
     "zensical>=0.0.59",
@@ -79,26 +99,35 @@ asyncio_mode = "auto"
 addopts = "-ra -q --strict-markers"
 markers = [
     "integration: End-to-end integration tests across synthetic workspaces.",
+    "demo: Demo user journey tests recorded with CliNarrator.",
 ]
 
 [tool.ruff]
 line-length = 100
 target-version = "py313"
+src = ["src"]
 
 [tool.ruff.lint]
 select = [
-    "E", "F", "W", "I", "UP", "B", "C4", "SIM", "RUF"
+    "E", "F", "W", "I", "UP", "B", "C4", "SIM", "RUF", "S"
 ]
-ignore = ["E501", "RUF022"]
+ignore = ["E501", "RUF022", "S603", "S607"]
 
 [tool.ruff.lint.per-file-ignores]
 "src/hexaqual/cli/*" = ["B008"]
+"tests/*" = ["S101", "S105", "S106", "S108"]
 
 [tool.ruff.lint.isort]
 known-first-party = ["hexaqual"]
 
+[tool.ty.environment]
+extra-paths = ["src"]
+
 [project.scripts]
 hexaqual = "hexaqual.cli.main:app"
+
+[project.entry-points."pytest11"]
+hexaqual = "hexaqual.adapters.testing.github_fixtures"
 
 [tool.importlinter]
 root_packages = ["hexaqual"]
@@ -154,3 +183,7 @@ exclude_lines = [
     "raise NotImplementedError",
     "return NotImplemented",
 ]
+
+[tool.uv]
+exclude-newer = "7 days"
+exclude-newer-package = { hexaflow = false, hexaqueue-collateral = false, hexaqueue-core = false, hexastack-auth = false, hexastack-core = false, hexastack-cqrs = false, hexastack-events = false, hexastack-fastapi = false, pytest-hexaqueue = false }

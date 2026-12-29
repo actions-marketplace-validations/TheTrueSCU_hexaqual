@@ -29,6 +29,8 @@ ENV/
 .cache/
 .coverage
 .coverage.*
+.benchmarks/
+benchmark_results*.json
 htmlcov/
 coverage.xml
 junit.xml
@@ -43,6 +45,11 @@ nosetests.xml
 .import_linter_cache/
 .mutmut-cache
 *.mutmut-cache
+.gremlins*
+*.gremlins*
+coverage/
+gremlins.json
+gremlins.html
 .ropeproject/
 logs/
 *.log
@@ -57,3 +64,8 @@ site/
 .agents/rules/hexaqual-*
 .agents/workflows/hexaqual-*
 .agents/skills/hexaqual_*
+
+# Local environment configuration
+.env
+.env.*
+!.env.example

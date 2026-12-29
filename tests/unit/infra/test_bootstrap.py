@@ -49,6 +49,17 @@ from hexaqual.domain.governance import (
     SanityCheckReport,
     SanityTarget,
 )
+from hexaqual.domain.iac import (
+    DiscoverIacAssetsCommand,
+    IacAssetInventory,
+    IacAuditReport,
+    IacCategory,
+    IacCheckStatus,
+    IacInventoryReport,
+    IacToolName,
+    IacToolResult,
+    RunIacAuditCommand,
+)
 from hexaqual.domain.pypi import (
     BuildPackagesCommand,
     CheckPyPiReleasesCommand,
@@ -80,6 +91,7 @@ from hexaqual.infra.bootstrap import create_governance_bus
 from hexaqual.ports.dependencies import DependencyAuditorPort
 from hexaqual.ports.github import GitHubApiPort
 from hexaqual.ports.governance import ToolRunnerPort
+from hexaqual.ports.iac import IacAuditorPort
 from hexaqual.ports.pypi import PyPiClientPort
 from hexaqual.ports.testing import TestingRunnerPort
 
@@ -98,6 +110,7 @@ def test_create_governance_bus_wires_and_dispatches():
     mock_runner.run_test_parity.return_value = CheckResult(
         "Parity", "test-pkg", CheckStatus.PASS, 0.05
     )
+    mock_runner.run_deptry.return_value = CheckResult("Deptry", "test-pkg", CheckStatus.PASS, 0.05)
     mock_runner.run_pytest.return_value = CheckResult("Pytest", "test-pkg", CheckStatus.PASS, 0.05)
 
     mock_dep_auditor = MagicMock(spec=DependencyAuditorPort)
@@ -107,8 +120,8 @@ def test_create_governance_bus_wires_and_dispatches():
     )
 
     mock_testing_runner = MagicMock(spec=TestingRunnerPort)
-    mock_testing_runner.run_mutmut.return_value = 0
-    mock_testing_runner.read_mutmut_cache.return_value = []
+    mock_testing_runner.run_mutation_testing.return_value = 0
+    mock_testing_runner.read_mutation_records.return_value = []
     mock_testing_runner.get_changed_lines.return_value = {}
     mock_testing_runner.find_impacted_tests.return_value = set()
     mock_testing_runner.get_tests_covering_line.return_value = []
@@ -140,12 +153,25 @@ def test_create_governance_bus_wires_and_dispatches():
     mock_pypi_client.publish_package.return_value = (True, "published")
     mock_pypi_client.get_git_commit_epoch.return_value = "1700000000"
 
+    mock_iac_auditor = MagicMock(spec=IacAuditorPort)
+    mock_iac_auditor.discover_assets.return_value = IacAssetInventory()
+    mock_iac_auditor.check_tool_availability.return_value = ()
+    skip_iac = IacToolResult(IacToolName.TOFU_FMT, IacCategory.OPENTOFU, IacCheckStatus.SKIP)
+    mock_iac_auditor.run_tofu_fmt.return_value = skip_iac
+    mock_iac_auditor.run_tofu_validate.return_value = skip_iac
+    mock_iac_auditor.run_tflint.return_value = skip_iac
+    mock_iac_auditor.run_trivy.return_value = skip_iac
+    mock_iac_auditor.run_checkov.return_value = skip_iac
+    mock_iac_auditor.run_hadolint.return_value = skip_iac
+    mock_iac_auditor.run_shellcheck.return_value = skip_iac
+
     bus = create_governance_bus(
         runner=mock_runner,
         dependency_auditor=mock_dep_auditor,
         testing_runner=mock_testing_runner,
         github_client=mock_github_client,
         pypi_client=mock_pypi_client,
+        iac_auditor=mock_iac_auditor,
     )
 
     # 1. Test dispatching a single governance command
@@ -169,7 +195,7 @@ def test_create_governance_bus_wires_and_dispatches():
     report = bus.dispatch(sanity_cmd)
     assert isinstance(report, SanityCheckReport)
     assert report.exit_code == 0
-    assert len(report.results) == 6
+    assert len(report.results) == 8
 
     # 3. Test dispatching dependency command
     extras_cmd = AuditExtrasParityCommand(repo_root=Path("/tmp"))
@@ -249,6 +275,10 @@ def test_create_governance_bus_wires_and_dispatches():
             "hexaqual.infra.handlers.generators.resolve_impacted_usage_targets",
             return_value=[],
         ),
+        patch(
+            "hexaqual.infra.handlers.generators._process_target_file",
+            return_value=("up_to_date", "USAGE.md", ""),
+        ),
     ):
         usage_res = bus.dispatch(GenerateUsageDocsCommand(check_only=True))
         assert isinstance(usage_res, UsageDocsReport)
@@ -284,3 +314,24 @@ def test_create_governance_bus_wires_and_dispatches():
 
     medium_res = bus.dispatch(PublishMediumArticlesCommand())
     assert isinstance(medium_res, MediumPublishReport)
+
+    # 10. Test dispatching IaC commands
+    iac_inv_res = bus.dispatch(DiscoverIacAssetsCommand(repo_root=Path("/tmp")))
+    assert isinstance(iac_inv_res, IacInventoryReport)
+
+    iac_audit_res = bus.dispatch(RunIacAuditCommand(repo_root=Path("/tmp")))
+    assert isinstance(iac_audit_res, IacAuditReport)
+
+
+def test_lazy_github_client_delegates_resolve_review_thread() -> None:
+    """Verify _LazyGitHubClient delegates resolve_review_thread to underlying adapter."""
+    from hexaqual.infra.bootstrap import _LazyGitHubClient
+
+    lazy_client = _LazyGitHubClient()
+    mock_inner = MagicMock(spec=GitHubApiPort)
+    mock_inner.resolve_review_thread.return_value = True
+    lazy_client._client = mock_inner
+
+    result = lazy_client.resolve_review_thread("thread_123")
+    assert result is True
+    mock_inner.resolve_review_thread.assert_called_once_with("thread_123")

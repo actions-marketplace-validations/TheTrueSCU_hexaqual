@@ -7,6 +7,7 @@ Notes/Architectural Intent:
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 from hexaqual.adapters.code_analysis.rope import (
@@ -51,13 +52,7 @@ class AlphabetizeCodeHandler:
     def _process_file(self, file_path: Path, dry_run: bool) -> tuple[str, bool]:
         rel = self._to_rel_path(file_path)
         try:
-            if dry_run:
-                content = file_path.read_text(encoding="utf-8")
-                changed = sort_python_file(file_path)
-                if changed:
-                    file_path.write_text(content, encoding="utf-8")
-                return rel, changed
-            changed = sort_python_file(file_path)
+            changed = sort_python_file(file_path, write=not dry_run)
             return rel, changed
         except Exception:
             return rel, False
@@ -113,8 +108,6 @@ class PublishMediumArticlesHandler:
             Coordinates draft uploads, publication on DEV.to, cross-link
             resolution, and documentation synchronization across the monorepo.
         """
-        import os
-
         from hexaqual.adapters.publishers.devto import (
             get_article_status_table,
             publish_or_upload_single,

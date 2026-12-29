@@ -8,7 +8,6 @@ Notes/Architectural Intent:
 
 from __future__ import annotations
 
-import json
 from dataclasses import asdict
 from typing import Any
 
@@ -24,6 +23,7 @@ from hexaqual.domain.github import (
     ChecksReport,
     CodeScanningReport,
     ExaminePrReport,
+    LabelSyncReport,
     OutputFormat,
     RepoStatus,
     SecurityCommentsReport,
@@ -126,6 +126,25 @@ class RichGitHubPresenterAdapter(GitHubPresenterPort):
             self._console.print(f"[dim]... and {len(report.alerts) - 50} more alerts[/dim]")
         return 0
 
+    def present_label_sync(self, report: LabelSyncReport) -> int:
+        """Render repository label synchronization results."""
+        if report.skipped_reason:
+            self._console.print(f"[yellow]⚠️ Skipped label sync: {report.skipped_reason}[/yellow]")
+            return 0
+        table = Table(
+            title=f"[bold cyan]GitHub CI Labels Sync ({report.owner}/{report.repo})[/bold cyan]",
+            show_header=True,
+            header_style="bold magenta",
+        )
+        table.add_column("Label", style="bold")
+        table.add_column("Status", width=12)
+        table.add_column("Color", width=10)
+        table.add_column("Description")
+        for item in report.items:
+            table.add_row(item.name, item.status, f"#{item.color}", item.description)
+        self._console.print(table)
+        return 0
+
 
 class JsonGitHubPresenterAdapter(GitHubPresenterPort):
     """Machine-readable JSON presenter for GitHub findings."""
@@ -146,7 +165,7 @@ class JsonGitHubPresenterAdapter(GitHubPresenterPort):
             "failed_logs": report.failed_logs or {},
             "is_clean": report.summary.is_clean,
         }
-        self._console.print(json.dumps(data, indent=2))
+        self._console.print_json(data=data)
         return 0 if report.summary.is_clean else 1
 
     def present_checks(self, report: ChecksReport) -> int:
@@ -156,12 +175,12 @@ class JsonGitHubPresenterAdapter(GitHubPresenterPort):
             "has_failure": report.has_failure,
             "checks": [asdict(c) for c in report.check_runs],
         }
-        self._console.print(json.dumps(data, indent=2))
+        self._console.print_json(data=data)
         return 1 if report.has_failure else 0
 
     def present_repo_status(self, status: RepoStatus) -> int:
         """Output repository governance status as JSON."""
-        self._console.print(json.dumps(asdict(status), indent=2))
+        self._console.print_json(data=asdict(status))
         return 0
 
     def present_security_comments(self, report: SecurityCommentsReport) -> int:
@@ -170,7 +189,7 @@ class JsonGitHubPresenterAdapter(GitHubPresenterPort):
             "pr_number": report.pr_number,
             "threads": [asdict(t) for t in report.threads],
         }
-        self._console.print(json.dumps(data, indent=2))
+        self._console.print_json(data=data)
         return 0
 
     def present_code_scanning(self, report: CodeScanningReport) -> int:
@@ -182,7 +201,12 @@ class JsonGitHubPresenterAdapter(GitHubPresenterPort):
         }
         if report.single_alert:
             data["single_alert"] = asdict(report.single_alert)
-        self._console.print(json.dumps(data, indent=2))
+        self._console.print_json(data=data)
+        return 0
+
+    def present_label_sync(self, report: LabelSyncReport) -> int:
+        """Output label sync results as JSON."""
+        self._console.print_json(data=asdict(report))
         return 0
 
 
@@ -319,6 +343,24 @@ class MarkdownGitHubPresenterAdapter(GitHubPresenterPort):
         for a in report.alerts[:50]:
             lines.append(
                 f"| `{a.rule_id}` | `{a.severity}` | `{a.path}:{a.start_line}` | {a.rule_description[:60]} |"
+            )
+        self._console.print("\n".join(lines))
+        return 0
+
+    def present_label_sync(self, report: LabelSyncReport) -> int:
+        """Format label sync results as Markdown."""
+        if report.skipped_reason:
+            self._console.print(f"> [!NOTE]\n> Skipped label sync: {report.skipped_reason}")
+            return 0
+        lines = [
+            f"# GitHub CI Labels Sync (`{report.owner}/{report.repo}`)",
+            "",
+            "| Label | Status | Color | Description |",
+            "| :--- | :--- | :--- | :--- |",
+        ]
+        for item in report.items:
+            lines.append(
+                f"| `{item.name}` | `{item.status}` | `#{item.color}` | {item.description} |"
             )
         self._console.print("\n".join(lines))
         return 0

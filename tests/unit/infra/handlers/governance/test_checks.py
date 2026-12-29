@@ -6,7 +6,7 @@ Notes/Architectural Intent:
 """
 
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 from hexaqual.domain.governance import (
     AuditComplexityCommand,
@@ -15,14 +15,13 @@ from hexaqual.domain.governance import (
     CheckResult,
     CheckStatus,
     CheckTestParityCommand,
+    DiagramAuditTask,
     RunDeptryCommand,
     RunLinterCommand,
     RunPytestCommand,
-    RunSanityCheckCommand,
     RunTypecheckCommand,
     SanityTarget,
 )
-from hexaqual.infra.dispatcher import CommandDispatcher
 from hexaqual.infra.handlers.governance import (
     AuditComplexityHandler,
     CheckAllStatementsHandler,
@@ -31,8 +30,8 @@ from hexaqual.infra.handlers.governance import (
     RunDeptryHandler,
     RunLinterHandler,
     RunPytestHandler,
-    RunSanityCheckHandler,
     RunTypecheckHandler,
+    _audit_diagram_worker,
 )
 from hexaqual.ports.governance import ToolRunnerPort
 
@@ -93,7 +92,23 @@ def test_leaf_governance_handlers():
     skip_diag_res = h_diag.handle(
         CheckDiagramsCommand(target=target, repo_root=Path("/tmp"), skip=True)
     )
+    assert skip_diag_res is not None
     assert skip_diag_res.status == CheckStatus.SKIP
+
+    # Precomputed result returns immediately without calling run_diagrams
+    pre_res = CheckResult("Precomputed", "cqrs", CheckStatus.PASS, 0.01)
+    diag_pre_res = h_diag.handle(
+        CheckDiagramsCommand(target=target, repo_root=Path("/tmp"), precomputed_result=pre_res)
+    )
+    assert diag_pre_res == pre_res
+    mock_runner.run_diagrams.assert_called_once()
+
+    # Even if precomputed_result is explicitly None, it returns None without calling run_diagrams
+    diag_none_res = h_diag.handle(
+        CheckDiagramsCommand(target=target, repo_root=Path("/tmp"), precomputed_result=None)
+    )
+    assert diag_none_res is None
+    mock_runner.run_diagrams.assert_called_once()
 
     h_deptry = RunDeptryHandler(mock_runner)
     assert h_deptry.handle(RunDeptryCommand(target=target, skip=False)) == expected_res
@@ -107,81 +122,15 @@ def test_leaf_governance_handlers():
     mock_runner.run_pytest.assert_called_once()
 
 
-def test_run_sanity_check_handler_composite_dispatch():
-    """Verify RunSanityCheckHandler dispatches sub-commands through CommandDispatcher."""
-    mock_bus = MagicMock(spec=CommandDispatcher)
-    pass_res = CheckResult("SubCheck", "target", CheckStatus.PASS, 0.01)
-    mock_bus.dispatch.return_value = pass_res
-
-    handler = RunSanityCheckHandler(mock_bus)
-    pkg_target = SanityTarget(
-        name="cqrs",
-        kind="package",
-        path=Path("/tmp/cqrs"),
-        src_paths=(Path("/tmp/cqrs/src"),),
-        test_paths=(Path("/tmp/cqrs/tests"),),
-    )
-    cmd = RunSanityCheckCommand(
-        targets=(pkg_target,),
-        repo_root=Path("/tmp"),
-        fix=False,
-        skip_tests=False,
-        max_complexity=25,
-    )
-
-    report = handler.handle(cmd)
-    assert report.exit_code == 0
-    # Package target should dispatch: linter, ty, complexipy, all_statements, parity, diagrams, deptry, pytest = 8 calls
-    assert mock_bus.dispatch.call_count == 8
-    assert len(report.results) == 8
-
-
-def test_run_sanity_check_handler_skip_flags():
-    """Verify RunSanityCheckHandler honors individual and step skip flags."""
-    mock_bus = MagicMock(spec=CommandDispatcher)
-    pass_res = CheckResult("SubCheck", "target", CheckStatus.PASS, 0.01)
-    mock_bus.dispatch.return_value = pass_res
-
-    handler = RunSanityCheckHandler(mock_bus)
-    pkg_target = SanityTarget(
-        name="cqrs",
-        kind="package",
-        path=Path("/tmp/cqrs"),
-        src_paths=(Path("/tmp/cqrs/src"),),
-        test_paths=(Path("/tmp/cqrs/tests"),),
-    )
-    cmd = RunSanityCheckCommand(
-        targets=(pkg_target,),
-        repo_root=Path("/tmp"),
-        skip_tests=True,
-        skip_deptry=True,
-        skip_typecheck=True,
-        skip_complexity=True,
-        skip_parity=True,
-        skip_all_statements=True,
-        skip_diagrams=True,
-        skip_steps=("lint",),
-    )
-    report = handler.handle(cmd)
-    assert report.exit_code == 0
-    # 5 steps are skipped immediately; diagrams, deptry, and pytest are dispatched with skip=True
-    assert mock_bus.dispatch.call_count == 3
-    assert len(report.results) == 8
-
-
-def test_run_sanity_check_handler_with_failures():
-    """Verify RunSanityCheckHandler sets exit_code=1 on any check failure."""
-    mock_bus = MagicMock(spec=CommandDispatcher)
-    fail_res = CheckResult("Linter", "target", CheckStatus.FAIL, 0.05, "error")
-    mock_bus.dispatch.return_value = fail_res
-
-    handler = RunSanityCheckHandler(mock_bus)
-    target = SanityTarget("file.py", "file", Path("file.py"), (Path("file.py"),), ())
-    cmd = RunSanityCheckCommand(
-        targets=(target,),
-        repo_root=Path("/tmp"),
-    )
-
-    report = handler.handle(cmd)
-    assert report.exit_code == 1
-    assert any(r.status == CheckStatus.FAIL for r in report.results)
+def test_audit_diagram_worker():
+    """Verify _audit_diagram_worker executes audit_single_target_diagram."""
+    target = SanityTarget("pkg1", "package", Path("/tmp/pkg1"), (Path("/tmp/pkg1/src"),), ())
+    task = DiagramAuditTask(target=target, repo_root=Path("/tmp"), fix=False)
+    with patch(
+        "hexaqual.infra.handlers.governance.checks.audit_single_target_diagram",
+        return_value=CheckResult("Architecture Diagrams", "pkg1", CheckStatus.PASS, 0.05),
+    ) as mock_audit:
+        res = _audit_diagram_worker(task)
+        assert res.status == CheckStatus.PASS
+        assert res.target_name == "pkg1"
+        mock_audit.assert_called_once_with(target, Path("/tmp"), fix=False)

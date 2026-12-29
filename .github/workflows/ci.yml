@@ -21,17 +21,25 @@ jobs:
           fetch-depth: 0
 
       - name: Install uv
-        uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4 # v10.1.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
 
+      - name: Visualize Pipeline DAG & Critical Path via Hexaflow
+        if: always()
+        run: |
+          uvx --python 3.13 --from "hexaflow>=0.5.0" hexaflow graph render .github/workflows/ci.yml --summary --critical-path
+
       - name: Set up Python
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
 
       - name: Install dependencies
-        run: uv sync --all-extras --dev
+        run: uv sync --locked --all-extras --dev
+
+      - name: Audit dependencies (pip-audit)
+        run: uv run pip-audit --local
 
       - name: Run Pre-Commit Quality Checks
         run: uv run pre-commit run --all-files
@@ -50,23 +58,26 @@ jobs:
           fetch-depth: 0
 
       - name: Install uv
-        uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4 # v10.1.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
 
       - name: Set up Python
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
 
       - name: Install dependencies
-        run: uv sync --all-extras --dev
+        run: uv sync --locked --all-extras --dev
 
       - name: Run Unit Tests
         run: uv run hexaqual test run -U --cov=hexaqual --cov-report=xml --cov-report=term-missing --junitxml=junit.xml -o junit_family=legacy
 
+      - name: Run Integration Tests
+        run: uv run pytest tests/integration/ -q --cov=hexaqual --cov-append --cov-report=xml
+
       - name: Upload coverage to Codecov
-        uses: codecov/codecov-action@fb8b3582c8e4def4969c97caa2f19720cb33a72f # v7
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
           files: coverage.xml
@@ -94,20 +105,46 @@ jobs:
           fetch-depth: 0
 
       - name: Install uv
-        uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4 # v10.1.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
 
       - name: Set up Python
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
 
       - name: Install dependencies
-        run: uv sync --all-extras --dev
+        run: uv sync --locked --all-extras --dev
 
       - name: Run Hypothesis Fuzzing
         run: uv run hexaqual test run -P
+
+  mutation-verification:
+    name: Mutation Testing Verification
+    needs: [test-suite]
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+
+      - name: Install dependencies
+        run: uv sync --locked --all-extras --dev
+
+      - name: Run Gremlins Mutation Testing (Domain Core)
+        run: uv run pytest tests/unit/domain --cov=src/hexaqual/domain --gremlins --gremlin-targets=src/hexaqual/domain -n auto --gremlin-workers=auto --gremlin-batch-size=10 --gremlin-batch
 
   # =========================================================================
   # Stage 4: Unified CI Success Status Check (Branch Protection Gate)
@@ -119,20 +156,55 @@ jobs:
       - quality-gate
       - test-suite
       - hypothesis-fuzzing
+      - mutation-verification
     if: ${{ always() }}
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+      actions: read
     steps:
+      - name: Checkout Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        if: always()
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        if: always()
+        with:
+          enable-cache: true
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        if: always()
+        with:
+          python-version: "3.13"
+
+      - name: Install dependencies
+        if: always()
+        run: uv sync --locked --all-extras --all-groups
+
+      - name: Generate CI Duration Breakdown & Trend Chart
+        if: always()
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          uv run hexaqual gh ci-duration --workflow CI --branch main --summary --pr "${{ github.event.pull_request.number }}" || true
+
       - name: Verify All Upstream Jobs Succeeded or Skipped
         run: |
           echo "Evaluating CI pipeline status:"
           echo "  Pre-Commit Quality Gate:      ${{ needs.quality-gate.result }}"
           echo "  Unit & Integration Tests:     ${{ needs.test-suite.result }}"
           echo "  Property-Based Fuzzing:       ${{ needs.hypothesis-fuzzing.result }}"
+          echo "  Mutation Testing:             ${{ needs.mutation-verification.result }}"
 
           results=(
             "${{ needs.quality-gate.result }}"
             "${{ needs.test-suite.result }}"
             "${{ needs.hypothesis-fuzzing.result }}"
+            "${{ needs.mutation-verification.result }}"
           )
 
           for res in "${results[@]}"; do

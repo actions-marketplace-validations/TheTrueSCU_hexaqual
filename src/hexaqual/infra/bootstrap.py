@@ -14,6 +14,9 @@ from hexaqual.adapters.github import GitHubHttpAdapter
 from hexaqual.adapters.runners.dependency_runner import (
     SubprocessDependencyAuditorAdapter,
 )
+from hexaqual.adapters.runners.iac_runner import (
+    SubprocessIacAuditorAdapter,
+)
 from hexaqual.adapters.runners.pypi_runner import (
     SubprocessPyPiRunnerAdapter,
 )
@@ -22,6 +25,9 @@ from hexaqual.adapters.runners.subprocess_runner import (
 )
 from hexaqual.adapters.runners.testing_runner import (
     SubprocessTestingRunnerAdapter,
+)
+from hexaqual.adapters.runners.workflows_runner import (
+    SubprocessWorkflowAuditorAdapter,
 )
 from hexaqual.domain.analysis import (
     FuzzRunCommand,
@@ -47,10 +53,12 @@ from hexaqual.domain.github import (
     InspectCodeScanningCommand,
     InspectRepoCommand,
     InspectSecurityCommentsCommand,
+    LabelSpec,
     PrSummary,
     RepoStatus,
     ReviewThread,
     SecurityAlert,
+    SyncLabelsCommand,
 )
 from hexaqual.domain.governance import (
     AuditComplexityCommand,
@@ -62,6 +70,11 @@ from hexaqual.domain.governance import (
     RunPytestCommand,
     RunSanityCheckCommand,
     RunTypecheckCommand,
+)
+from hexaqual.domain.iac import (
+    DiscoverIacAssetsCommand,
+    RunIacAuditCommand,
+    RunProwlerAuditCommand,
 )
 from hexaqual.domain.pypi import (
     BuildPackagesCommand,
@@ -80,6 +93,7 @@ from hexaqual.domain.testing import (
     RunImpactedTestsCommand,
     RunMutationTestsCommand,
 )
+from hexaqual.domain.workflows import RunWorkflowAuditCommand
 from hexaqual.infra.dispatcher import CommandDispatcher
 from hexaqual.infra.handlers.analysis import (
     FuzzRunHandler,
@@ -104,6 +118,7 @@ from hexaqual.infra.handlers.github import (
     InspectCodeScanningHandler,
     InspectRepoHandler,
     InspectSecurityCommentsHandler,
+    SyncLabelsHandler,
 )
 from hexaqual.infra.handlers.governance import (
     AuditComplexityHandler,
@@ -115,6 +130,11 @@ from hexaqual.infra.handlers.governance import (
     RunPytestHandler,
     RunSanityCheckHandler,
     RunTypecheckHandler,
+)
+from hexaqual.infra.handlers.iac import (
+    DiscoverIacAssetsHandler,
+    RunIacAuditHandler,
+    RunProwlerAuditHandler,
 )
 from hexaqual.infra.handlers.pypi import (
     BuildPackagesHandler,
@@ -133,9 +153,11 @@ from hexaqual.infra.handlers.testing import (
     RunImpactedTestsHandler,
     RunMutationTestsHandler,
 )
+from hexaqual.infra.handlers.workflows import RunWorkflowAuditHandler
 from hexaqual.ports.dependencies import DependencyAuditorPort
 from hexaqual.ports.github import GitHubApiPort
 from hexaqual.ports.governance import ToolRunnerPort
+from hexaqual.ports.iac import IacAuditorPort
 from hexaqual.ports.pypi import PyPiClientPort
 from hexaqual.ports.testing import TestingRunnerPort
 
@@ -167,6 +189,9 @@ class _LazyGitHubClient(GitHubApiPort):
     def get_review_threads(self, pr_number: int) -> list[ReviewThread]:
         return self._get_client().get_review_threads(pr_number)
 
+    def resolve_review_thread(self, thread_id: str) -> bool:
+        return self._get_client().resolve_review_thread(thread_id)
+
     def get_code_scanning_alerts(
         self, ref: str | None = None, state: str = "open"
     ) -> list[SecurityAlert]:
@@ -181,6 +206,17 @@ class _LazyGitHubClient(GitHubApiPort):
     def get_workflow_runs(self, branch: str | None = None, limit: int = 5) -> list[dict[str, Any]]:
         return self._get_client().get_workflow_runs(branch=branch, limit=limit)
 
+    def list_labels(self, owner: str | None = None, repo: str | None = None) -> list[LabelSpec]:
+        return self._get_client().list_labels(owner=owner, repo=repo)
+
+    def ensure_label(
+        self,
+        label: LabelSpec,
+        owner: str | None = None,
+        repo: str | None = None,
+    ) -> str:
+        return self._get_client().ensure_label(label, owner=owner, repo=repo)
+
 
 def create_governance_bus(
     runner: ToolRunnerPort | None = None,
@@ -189,6 +225,7 @@ def create_governance_bus(
     github_client: GitHubApiPort | None = None,
     pypi_client: PyPiClientPort | None = None,
     repo_root: Path | None = None,
+    iac_auditor: IacAuditorPort | None = None,
 ) -> CommandDispatcher:
     """Construct and configure CommandBus with all governance handlers registered.
 
@@ -201,6 +238,7 @@ def create_governance_bus(
         github_client: Optional GitHubApiPort adapter. Defaults to GitHubHttpAdapter.
         pypi_client: Optional PyPiClientPort adapter. Defaults to SubprocessPyPiRunnerAdapter.
         repo_root: Optional Path to repository root. Defaults to auto-detection.
+        iac_auditor: Optional IacAuditorPort adapter. Defaults to SubprocessIacAuditorAdapter.
 
     Returns:
         Configured SynchronousCommandBus instance.
@@ -208,13 +246,14 @@ def create_governance_bus(
     Notes/Architectural Intent:
         Creates a circular binding where the composite RunSanityCheckHandler receives
         the bus itself to dispatch individual check commands, and registers
-        governance, dependency audit, testing/mutation, GitHub, and PyPI handlers.
+        governance, dependency audit, testing/mutation, GitHub, PyPI, and IaC handlers.
     """
     actual_runner = runner or SubprocessToolRunnerAdapter()
     actual_dep_auditor = dependency_auditor or SubprocessDependencyAuditorAdapter()
     actual_testing_runner = testing_runner or SubprocessTestingRunnerAdapter()
     actual_github_client = github_client or _LazyGitHubClient()
     actual_pypi_client = pypi_client or SubprocessPyPiRunnerAdapter()
+    actual_iac_auditor = iac_auditor or SubprocessIacAuditorAdapter()
     bus = CommandDispatcher()
     registry = bus
 
@@ -295,6 +334,9 @@ def create_governance_bus(
     inspect_security_comments_handler = InspectSecurityCommentsHandler(actual_github_client)
     registry.register(InspectSecurityCommentsCommand, inspect_security_comments_handler.handle)
 
+    sync_labels_handler = SyncLabelsHandler(actual_github_client)
+    registry.register(SyncLabelsCommand, sync_labels_handler.handle)
+
     # 6. Register PyPI release handlers
     check_pypi_handler = CheckPyPiReleasesHandler(actual_pypi_client)
     registry.register(CheckPyPiReleasesCommand, check_pypi_handler.handle)
@@ -334,5 +376,20 @@ def create_governance_bus(
 
     medium_handler = PublishMediumArticlesHandler(root=repo_root)
     registry.register(PublishMediumArticlesCommand, medium_handler.handle)
+
+    # 10. Register IaC discovery and audit handlers
+    discover_iac_handler = DiscoverIacAssetsHandler(actual_iac_auditor)
+    registry.register(DiscoverIacAssetsCommand, discover_iac_handler.handle)
+
+    run_iac_handler = RunIacAuditHandler(actual_iac_auditor)
+    registry.register(RunIacAuditCommand, run_iac_handler.handle)
+
+    run_prowler_handler = RunProwlerAuditHandler(actual_iac_auditor)
+    registry.register(RunProwlerAuditCommand, run_prowler_handler.handle)
+
+    # 11. Register GitHub Actions workflow auditing handler
+    workflow_auditor = SubprocessWorkflowAuditorAdapter()
+    run_workflow_handler = RunWorkflowAuditHandler(workflow_auditor)
+    registry.register(RunWorkflowAuditCommand, run_workflow_handler.handle)
 
     return bus

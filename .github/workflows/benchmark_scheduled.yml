@@ -1,0 +1,66 @@
+name: Scheduled Performance Benchmarks
+
+on:
+  schedule:
+    - cron: "0 4 * * 0"  # 04:00 UTC every Sunday
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  benchmarks:
+    name: Microbenchmark Suite Execution
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+
+      - name: Visualize Pipeline DAG & Critical Path via Hexaflow
+        if: always()
+        run: |
+          uvx --python 3.13 --from "hexaflow>=0.5.0" hexaflow graph render .github/workflows/benchmark_scheduled.yml --summary --critical-path
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+
+      - name: Install Dependencies
+        run: uv sync --locked --all-extras --all-groups
+
+      - name: Restore Benchmark History
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: .benchmarks_history/
+          key: benchmark-history-${{ runner.os }}-${{ github.run_id }}
+          restore-keys: |
+            benchmark-history-${{ runner.os }}-
+
+      - name: Run Microbenchmarks
+        run: |
+          uv run pytest tests/benchmarks -n 0 --benchmark-enable --benchmark-only --no-cov --benchmark-autosave --benchmark-json=benchmark_results.json
+
+      - name: Generate Benchmark Summary & Latency Trend Charts
+        if: always()
+        run: |
+          uv run hexaqual test benchmark-report --results benchmark_results.json --history .benchmarks_history/history.json --summary || true
+
+      - name: Save Benchmark History
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        if: always()
+        with:
+          path: .benchmarks_history/
+          key: benchmark-history-${{ runner.os }}-${{ github.run_id }}
+
+      - name: Upload Benchmark Results
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v4
+        with:
+          name: benchmark-results
+          path: benchmark_results.json
+          retention-days: 30

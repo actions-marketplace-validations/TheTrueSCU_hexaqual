@@ -10,6 +10,7 @@ from hexaqual.adapters.code_analysis.test_parity import (
     check_package_parity,
     check_src_to_test_symmetry,
     check_test_directories_inits,
+    clean_empty_test_directories,
 )
 
 
@@ -17,13 +18,47 @@ def test_check_test_directories_inits(tmp_path: Path) -> None:
     """Verify detection of missing __init__.py files in test subdirectories."""
     tests_dir = tmp_path / "tests" / "unit" / "sub"
     tests_dir.mkdir(parents=True)
+    (tests_dir / "test_sample.py").touch()
+
+    # Empty and __pycache__-only directories should be ignored
+    stale_dir = tmp_path / "tests" / "unit" / "stale" / "__pycache__"
+    stale_dir.mkdir(parents=True)
+    (stale_dir / "test_old.cpython-312.pyc").touch()
+    (tmp_path / "tests" / "unit" / "empty_dir").mkdir()
+
     errors = check_test_directories_inits(tmp_path)
-    assert len(errors) == 2  # missing in unit/ and sub/
+    assert len(errors) == 2  # missing in unit/ and sub/ (not stale/ or empty_dir/)
 
     (tmp_path / "tests" / "unit" / "__init__.py").touch()
     (tests_dir / "__init__.py").touch()
     errors_clean = check_test_directories_inits(tmp_path)
     assert errors_clean == []
+
+
+def test_clean_empty_test_directories(tmp_path: Path) -> None:
+    """Verify clean_empty_test_directories removes cache-only dirs but keeps fixture/test dirs."""
+    stale_cache = tmp_path / "tests" / "unit" / "stale" / "__pycache__"
+    stale_cache.mkdir(parents=True)
+    (stale_cache / "old.cpython-312.pyc").touch()
+    (tmp_path / "tests" / "unit" / "stale" / "orphan.pyc").touch()
+
+    empty_dir = tmp_path / "tests" / "unit" / "empty_dir"
+    empty_dir.mkdir(parents=True)
+
+    fixture_dir = tmp_path / "tests" / "unit" / "fixtures"
+    fixture_dir.mkdir(parents=True)
+    (fixture_dir / "data.json").write_text("{}", encoding="utf-8")
+
+    active_dir = tmp_path / "tests" / "unit" / "active"
+    active_dir.mkdir(parents=True)
+    (active_dir / "test_ok.py").touch()
+
+    removed = clean_empty_test_directories(tmp_path)
+    assert not (tmp_path / "tests" / "unit" / "stale").exists()
+    assert not empty_dir.exists()
+    assert len(removed) == 2
+    assert fixture_dir.exists()
+    assert active_dir.exists()
 
 
 def test_check_package_parity_clean(tmp_path: Path) -> None:
@@ -104,3 +139,11 @@ def test_test_parity_analyzer_class(tmp_path: Path) -> None:
     analyzer = TestParityAnalyzer()
     assert analyzer.audit_parity(tmp_path) == []
     assert analyzer.audit_architecture_parity(tmp_path) == []
+
+
+def test_check_package_parity_no_src_dir(tmp_path: Path) -> None:
+    """Verify check_package_parity handles package without src directory."""
+    pkg_dir = tmp_path / "packages" / "no_src_pkg"
+    pkg_dir.mkdir(parents=True)
+    errors = check_package_parity(pkg_dir, tmp_path)
+    assert errors == []

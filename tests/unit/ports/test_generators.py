@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-import pytest
+import inspect
 
+from hexaqual.domain.docs_drift import DocDriftReport
 from hexaqual.domain.generators import (
     ArchonReport,
     DocLinksReport,
@@ -28,11 +29,14 @@ class DummyGeneratorPresenter(GeneratorPresenterPort):
     def present_doc_links(self, report: DocLinksReport) -> int:
         return 0 if report.is_successful else 1
 
+    def present_doc_drift(self, report: DocDriftReport) -> int:
+        return 0 if report.is_successful else 1
+
 
 def test_generator_presenter_port_instantiation() -> None:
-    """Verify GeneratorPresenterPort cannot be instantiated directly without implementations."""
-    with pytest.raises(TypeError):
-        GeneratorPresenterPort()  # type: ignore[abstract]
+    """Verify GeneratorPresenterPort is an abstract interface."""
+    assert inspect.isabstract(GeneratorPresenterPort)
+    assert "present_pydeps" in GeneratorPresenterPort.__abstractmethods__
 
 
 def test_concrete_generator_presenter() -> None:

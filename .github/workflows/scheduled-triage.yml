@@ -1,0 +1,43 @@
+name: Scheduled CI Failure Triage
+
+on:
+  workflow_run:
+    workflows:
+      - "Coverage-Guided & Security Fuzzing"
+      - "Scheduled Mutation Testing Audit"
+      - "Scheduled Performance Benchmarks"
+      - "OpenSSF Scorecard"
+      - "CodeQL Analysis"
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: "GitHub Actions run ID to triage"
+        required: true
+        type: string
+      workflow_name:
+        description: "Display name of the failing workflow"
+        required: false
+        default: "Scheduled Workflow"
+        type: string
+
+permissions:
+  actions: read
+  contents: read
+  issues: write
+
+jobs:
+  triage:
+    name: Gemini Scheduled Failure Triage
+    if: >-
+      (github.event_name == 'workflow_run' &&
+       github.event.workflow_run.conclusion == 'failure' &&
+       github.event.workflow_run.event == 'schedule') ||
+      github.event_name == 'workflow_dispatch'
+    uses: ./.github/workflows/reusable-failure-triage.yml
+    with:
+      run-id: ${{ format('{0}', github.event_name == 'workflow_dispatch' && inputs.run_id || github.event.workflow_run.id) }}
+      workflow-name: ${{ github.event_name == 'workflow_dispatch' && inputs.workflow_name || github.event.workflow_run.name }}
+      hexaqual-ref: ${{ github.sha }}
+    secrets:
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}

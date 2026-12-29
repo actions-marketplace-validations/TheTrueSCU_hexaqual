@@ -1,31 +1,38 @@
-"""CQRS Command Handlers for repository governance and sanity verification.
+"""Composite sanity-check CQRS handler orchestrating verification workflows.
 
 Notes/Architectural Intent:
-    Decouples verification business logic from execution mechanisms. Each check
-    is a discrete CommandHandler, and RunSanityCheckHandler composites sub-checks
-    by dispatching sub-commands directly across the CommandBusPort.
+    Dispatches individual domain commands across the CommandBusPort, compositing
+    results and calculating total runtime and overall exit status.
 """
 
 from __future__ import annotations
 
+import asyncio
+import concurrent.futures
+import shutil
 import time
 from typing import Any
 
 from hexaflow import (
+    ExecutionPool,
     InMemoryStateStore,
+    StageExecutionMode,
     StepContext,
     StepStatus,
     TriggerRule,
     Workflow,
 )
 
+from hexaqual.adapters.code_analysis.pydeps import audit_single_target_diagram
 from hexaqual.domain.governance import (
+    UNSET,
     AuditComplexityCommand,
     CheckAllStatementsCommand,
     CheckDiagramsCommand,
     CheckResult,
     CheckStatus,
     CheckTestParityCommand,
+    DiagramAuditTask,
     RunDeptryCommand,
     RunLinterCommand,
     RunPytestCommand,
@@ -34,214 +41,15 @@ from hexaqual.domain.governance import (
     SanityCheckReport,
     SanityTarget,
 )
+from hexaqual.domain.iac import (
+    IacAuditReport,
+    IacCheckStatus,
+    RunIacAuditCommand,
+)
 from hexaqual.infra.dispatcher import CommandDispatcher
-from hexaqual.ports.governance import ToolRunnerPort
+from hexaqual.infra.handlers.governance.checks import _audit_diagram_worker
 
-__all__ = [
-    "AuditComplexityHandler",
-    "CheckAllStatementsHandler",
-    "CheckDiagramsHandler",
-    "CheckTestParityHandler",
-    "RunDeptryHandler",
-    "RunLinterHandler",
-    "RunPytestHandler",
-    "RunSanityCheckHandler",
-    "RunTypecheckHandler",
-]
-
-
-class RunLinterHandler:
-    """Handler executing lint and formatting checks via ToolRunnerPort."""
-
-    def __init__(self, runner: ToolRunnerPort) -> None:
-        """Initialize with tool runner port.
-
-        Args:
-            runner: Concrete ToolRunnerPort implementation.
-        """
-        self._runner = runner
-
-    def handle(self, command: RunLinterCommand) -> CheckResult:
-        """Execute linter check.
-
-        Args:
-            command: RunLinterCommand specification.
-
-        Returns:
-            CheckResult outcome.
-        """
-        return self._runner.run_ruff(command.paths, command.target_name, fix=command.fix)
-
-
-class RunTypecheckHandler:
-    """Handler executing static typechecks via ToolRunnerPort."""
-
-    def __init__(self, runner: ToolRunnerPort) -> None:
-        """Initialize with tool runner port.
-
-        Args:
-            runner: Concrete ToolRunnerPort implementation.
-        """
-        self._runner = runner
-
-    def handle(self, command: RunTypecheckCommand) -> CheckResult:
-        """Execute typecheck.
-
-        Args:
-            command: RunTypecheckCommand specification.
-
-        Returns:
-            CheckResult outcome.
-        """
-        return self._runner.run_ty(command.paths, command.target_name)
-
-
-class AuditComplexityHandler:
-    """Handler auditing cognitive complexity via ToolRunnerPort."""
-
-    def __init__(self, runner: ToolRunnerPort) -> None:
-        """Initialize with tool runner port.
-
-        Args:
-            runner: Concrete ToolRunnerPort implementation.
-        """
-        self._runner = runner
-
-    def handle(self, command: AuditComplexityCommand) -> CheckResult:
-        """Execute complexity audit.
-
-        Args:
-            command: AuditComplexityCommand specification.
-
-        Returns:
-            CheckResult outcome.
-        """
-        return self._runner.run_complexipy(
-            command.paths, command.target_name, max_complexity=command.max_complexity
-        )
-
-
-class CheckAllStatementsHandler:
-    """Handler verifying __all__ integrity via ToolRunnerPort."""
-
-    def __init__(self, runner: ToolRunnerPort) -> None:
-        """Initialize with tool runner port.
-
-        Args:
-            runner: Concrete ToolRunnerPort implementation.
-        """
-        self._runner = runner
-
-    def handle(self, command: CheckAllStatementsCommand) -> CheckResult:
-        """Execute __all__ check.
-
-        Args:
-            command: CheckAllStatementsCommand specification.
-
-        Returns:
-            CheckResult outcome.
-        """
-        return self._runner.run_all_statements(command.paths, command.target_name, fix=command.fix)
-
-
-class CheckTestParityHandler:
-    """Handler validating unit test symmetry via ToolRunnerPort."""
-
-    def __init__(self, runner: ToolRunnerPort) -> None:
-        """Initialize with tool runner port.
-
-        Args:
-            runner: Concrete ToolRunnerPort implementation.
-        """
-        self._runner = runner
-
-    def handle(self, command: CheckTestParityCommand) -> CheckResult:
-        """Execute parity audit.
-
-        Args:
-            command: CheckTestParityCommand specification.
-
-        Returns:
-            CheckResult outcome.
-        """
-        return self._runner.run_test_parity(command.target, command.repo_root)
-
-
-class CheckDiagramsHandler:
-    """Handler validating or updating architecture diagrams via ToolRunnerPort."""
-
-    def __init__(self, runner: ToolRunnerPort) -> None:
-        """Initialize with tool runner port.
-
-        Args:
-            runner: Concrete ToolRunnerPort implementation.
-        """
-        self._runner = runner
-
-    def handle(self, command: CheckDiagramsCommand) -> CheckResult:
-        """Execute architecture diagram audit.
-
-        Args:
-            command: CheckDiagramsCommand specification.
-
-        Returns:
-            CheckResult outcome.
-        """
-        if command.skip:
-            return CheckResult(
-                "Architecture Diagrams",
-                command.target.name,
-                CheckStatus.SKIP,
-                0.0,
-                "Skipped via --skip-diagrams",
-            )
-        return self._runner.run_diagrams(command.target, command.repo_root, fix=command.fix)
-
-
-class RunDeptryHandler:
-    """Handler executing deptry dependency audits via ToolRunnerPort."""
-
-    def __init__(self, runner: ToolRunnerPort) -> None:
-        """Initialize with tool runner port.
-
-        Args:
-            runner: Concrete ToolRunnerPort implementation.
-        """
-        self._runner = runner
-
-    def handle(self, command: RunDeptryCommand) -> CheckResult:
-        """Execute deptry audit.
-
-        Args:
-            command: RunDeptryCommand specification.
-
-        Returns:
-            CheckResult outcome.
-        """
-        return self._runner.run_deptry(command.target, skip=command.skip)
-
-
-class RunPytestHandler:
-    """Handler executing test suites via ToolRunnerPort."""
-
-    def __init__(self, runner: ToolRunnerPort) -> None:
-        """Initialize with tool runner port.
-
-        Args:
-            runner: Concrete ToolRunnerPort implementation.
-        """
-        self._runner = runner
-
-    def handle(self, command: RunPytestCommand) -> CheckResult:
-        """Execute test runner.
-
-        Args:
-            command: RunPytestCommand specification.
-
-        Returns:
-            CheckResult outcome.
-        """
-        return self._runner.run_pytest(command.target, command.repo_root, skip=command.skip)
+__all__ = ["RunSanityCheckHandler"]
 
 
 class RunSanityCheckHandler:
@@ -280,19 +88,107 @@ class RunSanityCheckHandler:
             skip_set.add("diagrams")
         return skip_set
 
+    def _audit_all_diagrams_parallel(
+        self,
+        command: RunSanityCheckCommand,
+    ) -> dict[str, CheckResult]:
+        """Audit package diagrams in parallel using hexaflow ProcessPoolExecutor.
+
+        Args:
+            command: RunSanityCheckCommand specification.
+
+        Returns:
+            Dictionary mapping package names to precomputed CheckResults.
+
+        Notes/Architectural Intent:
+            Fans out diagram checking across all CPU cores concurrently via
+            hexaflow.Workflow and ExecutionPool.PROCESS, reducing multi-package
+            diagram checking from sequential multi-second runs to ~1.2s.
+        """
+        package_targets = [t for t in command.targets if t.kind == "package"]
+        if not package_targets:
+            return {}
+
+        pydeps_dir = command.repo_root / "docs" / "assets" / "pydeps"
+        if not pydeps_dir.is_dir():
+            return {
+                target.name: CheckResult(
+                    "Architecture Diagrams",
+                    target.name,
+                    CheckStatus.SKIP,
+                    0.0,
+                    "No docs/assets/pydeps directory",
+                )
+                for target in package_targets
+            }
+
+        if shutil.which("dot") is None:
+            return {
+                target.name: CheckResult(
+                    "Architecture Diagrams",
+                    target.name,
+                    CheckStatus.SKIP,
+                    0.0,
+                    "Graphviz 'dot' not installed",
+                )
+                for target in package_targets
+            }
+
+        if len(package_targets) == 1:
+            target = package_targets[0]
+            return {
+                target.name: audit_single_target_diagram(target, command.repo_root, fix=command.fix)
+            }
+
+        tasks = [
+            DiagramAuditTask(target=target, repo_root=command.repo_root, fix=command.fix)
+            for target in package_targets
+        ]
+
+        with Workflow("diagrams-parallel-audit", state_store=InMemoryStateStore()) as wf:
+
+            @wf.step("tasks")
+            def _get_diagram_tasks(ctx: StepContext) -> list[DiagramAuditTask]:
+                return tasks
+
+            wf.map_step(
+                name="diagrams",
+                over="tasks",
+                pool=ExecutionPool.PROCESS,
+                concurrency_limit=command.parallelism,
+            )(_audit_diagram_worker)
+
+            state = wf.run()
+            chk = state.step_checkpoints.get("diagrams")
+            if chk and isinstance(chk.output_payload, list):
+                return {
+                    res.target_name: res
+                    for res in chk.output_payload
+                    if isinstance(res, CheckResult)
+                }
+        return {}
+
     def _register_static_checks(
         self,
         wf: Workflow,
         target: SanityTarget,
         command: RunSanityCheckCommand,
         skip_set: set[str],
+        diagram_results: dict[str, CheckResult] | None = None,
     ) -> None:
         """Register Stage 1 static checks on the workflow."""
         combined_paths = target.src_paths + target.test_paths
+        is_concurrent = command.parallelism > 1 and not command.fix
+        stage_mode = (
+            StageExecutionMode.CONCURRENT_ALL if is_concurrent else StageExecutionMode.SEQUENTIAL
+        )
+        step_pool = ExecutionPool.THREAD if is_concurrent else ExecutionPool.ASYNC
+        wf.stage("static_checks", execution_mode=stage_mode)
 
         @wf.step(
             name="lint",
             stage="static_checks",
+            pool=step_pool,
             trigger_rule=TriggerRule.ALL_SUCCESS_OR_SKIPPED,
         )
         def _lint(ctx: StepContext) -> CheckResult:
@@ -315,6 +211,7 @@ class RunSanityCheckHandler:
         @wf.step(
             name="all_statements",
             stage="static_checks",
+            pool=step_pool,
             trigger_rule=TriggerRule.ALL_SUCCESS_OR_SKIPPED,
         )
         def _all_statements(ctx: StepContext) -> CheckResult:
@@ -339,6 +236,7 @@ class RunSanityCheckHandler:
             @wf.step(
                 name="test_parity",
                 stage="static_checks",
+                pool=step_pool,
                 trigger_rule=TriggerRule.ALL_SUCCESS_OR_SKIPPED,
             )
             def _test_parity(ctx: StepContext) -> CheckResult:
@@ -360,16 +258,22 @@ class RunSanityCheckHandler:
             @wf.step(
                 name="diagrams",
                 stage="static_checks",
+                pool=step_pool,
                 trigger_rule=TriggerRule.ALL_SUCCESS_OR_SKIPPED,
             )
             def _diagrams(ctx: StepContext) -> CheckResult:
                 is_skipped = "diagrams" in skip_set or command.skip_diagrams
+                if diagram_results is not None and target.name in diagram_results:
+                    precomputed = diagram_results[target.name]
+                else:
+                    precomputed = UNSET
                 return self._bus.dispatch(
                     CheckDiagramsCommand(
                         target=target,
                         repo_root=command.repo_root,
                         fix=command.fix,
                         skip=is_skipped,
+                        precomputed_result=precomputed,
                     )
                 )
 
@@ -382,11 +286,19 @@ class RunSanityCheckHandler:
     ) -> None:
         """Register Stage 2 deep analysis checks on the workflow."""
         combined_paths = target.src_paths + target.test_paths
+        stage_mode = (
+            StageExecutionMode.CONCURRENT_ALL
+            if command.parallelism > 1
+            else StageExecutionMode.SEQUENTIAL
+        )
+        step_pool = ExecutionPool.THREAD if command.parallelism > 1 else ExecutionPool.ASYNC
+        wf.stage("analysis", execution_mode=stage_mode)
 
         @wf.step(
             name="typecheck",
             stage="analysis",
             depends_on=["lint"],
+            pool=step_pool,
             trigger_rule=TriggerRule.ALL_SUCCESS_OR_SKIPPED,
         )
         def _typecheck(ctx: StepContext) -> CheckResult:
@@ -409,6 +321,7 @@ class RunSanityCheckHandler:
             name="complexity",
             stage="analysis",
             depends_on=["lint"],
+            pool=step_pool,
             trigger_rule=TriggerRule.ALL_SUCCESS_OR_SKIPPED,
         )
         def _complexity(ctx: StepContext) -> CheckResult:
@@ -434,6 +347,7 @@ class RunSanityCheckHandler:
                 name="deptry",
                 stage="analysis",
                 depends_on=["lint"],
+                pool=step_pool,
                 trigger_rule=TriggerRule.ALL_SUCCESS_OR_SKIPPED,
             )
             def _deptry(ctx: StepContext) -> CheckResult:
@@ -525,25 +439,144 @@ class RunSanityCheckHandler:
         self,
         target: SanityTarget,
         command: RunSanityCheckCommand,
+        diagram_results: dict[str, CheckResult] | None = None,
     ) -> list[CheckResult]:
-        """Execute standard check battery for a single target via a hexaflow Workflow DAG.
-
-        Notes/Architectural Intent:
-            Dogfoods hexaflow to organize checks into a directed acyclic graph.
-            Static leaf checks (lint, all_statements, test_parity) run first,
-            followed by static analysis (typecheck, complexity, deptry) and dynamic test
-            execution (pytest), collecting CheckResults through step checkpoints.
-        """
+        """Execute standard check battery for a single target via a hexaflow Workflow DAG."""
         skip_set = self._build_skip_set(command)
-        wf = Workflow(
+        with Workflow(
             f"sanity-{target.name}",
             state_store=InMemoryStateStore(),
+        ) as wf:
+            self._register_static_checks(
+                wf, target, command, skip_set, diagram_results=diagram_results
+            )
+            self._register_analysis_checks(wf, target, command, skip_set)
+            self._register_verification_checks(wf, target, command, skip_set)
+            state = wf.run()
+            return self._collect_workflow_results(state, target)
+
+    async def _execute_target_checks_async(
+        self,
+        target: SanityTarget,
+        command: RunSanityCheckCommand,
+        diagram_results: dict[str, CheckResult] | None = None,
+    ) -> list[CheckResult]:
+        """Asynchronously execute standard check battery for a single target."""
+        skip_set = self._build_skip_set(command)
+        with Workflow(
+            f"sanity-{target.name}",
+            state_store=InMemoryStateStore(),
+        ) as wf:
+            self._register_static_checks(
+                wf, target, command, skip_set, diagram_results=diagram_results
+            )
+            self._register_analysis_checks(wf, target, command, skip_set)
+            self._register_verification_checks(wf, target, command, skip_set)
+            state = await wf.run_async()
+            return self._collect_workflow_results(state, target)
+
+    async def _execute_all_targets_parallel(
+        self,
+        command: RunSanityCheckCommand,
+        diagram_results: dict[str, CheckResult],
+    ) -> list[CheckResult]:
+        """Execute all target check pipelines concurrently bounded by parallelism."""
+        sem = asyncio.Semaphore(command.parallelism)
+
+        async def _run_target_bounded(target: SanityTarget) -> list[CheckResult]:
+            async with sem:
+                return await self._execute_target_checks_async(
+                    target, command, diagram_results=diagram_results
+                )
+
+        tasks = [_run_target_bounded(target) for target in command.targets]
+        results_nested = await asyncio.gather(*tasks)
+        combined: list[CheckResult] = []
+        for res_list in results_nested:
+            combined.extend(res_list)
+        return combined
+
+    def _run_targets_concurrent(
+        self,
+        command: RunSanityCheckCommand,
+        diagram_results: dict[str, CheckResult],
+    ) -> list[CheckResult]:
+        """Safely execute all target pipelines concurrently across asyncio event loops."""
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+
+        if loop and loop.is_running():
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                return pool.submit(
+                    lambda: asyncio.run(
+                        self._execute_all_targets_parallel(command, diagram_results)
+                    )
+                ).result()
+
+        return asyncio.run(self._execute_all_targets_parallel(command, diagram_results))
+
+    def _run_targets_sequential(
+        self,
+        command: RunSanityCheckCommand,
+        diagram_results: dict[str, CheckResult],
+    ) -> list[CheckResult]:
+        """Execute targets sequentially one by one."""
+        all_results: list[CheckResult] = []
+        for target in command.targets:
+            all_results.extend(
+                self._execute_target_checks(target, command, diagram_results=diagram_results)
+            )
+        return all_results
+
+    def _run_iac_check(self, command: RunSanityCheckCommand) -> CheckResult:
+        """Dispatch optional auto-detecting IaC lint and security gate."""
+        target_name = command.repo_root.name or "workspace"
+        report: IacAuditReport = self._bus.dispatch(
+            RunIacAuditCommand(repo_root=command.repo_root, fix=command.fix)
         )
-        self._register_static_checks(wf, target, command, skip_set)
-        self._register_analysis_checks(wf, target, command, skip_set)
-        self._register_verification_checks(wf, target, command, skip_set)
-        state = wf.run()
-        return self._collect_workflow_results(state, target)
+        if not report.inventory.has_any:
+            return CheckResult(
+                check_name="IaC Lint & Security",
+                target_name=target_name,
+                status=CheckStatus.SKIP,
+                duration=report.total_duration,
+                details="No IaC assets discovered",
+            )
+        if report.results and all(r.status == IacCheckStatus.SKIP for r in report.results):
+            return CheckResult(
+                check_name="IaC Lint & Security",
+                target_name=target_name,
+                status=CheckStatus.SKIP,
+                duration=report.total_duration,
+                details="All IaC tools skipped",
+            )
+        if report.exit_code != 0:
+            failed_tools = [r for r in report.results if r.status == IacCheckStatus.FAIL]
+            err_lines = [
+                f"[{f.tool.value}] {f.file_path}{f':{f.line}' if f.line else ''}: {f.message}"
+                for f in report.findings[:20]
+            ]
+            if not err_lines:
+                err_lines = [
+                    f"[{r.tool.value}] {r.error_output or r.details}" for r in failed_tools
+                ]
+            return CheckResult(
+                check_name="IaC Lint & Security",
+                target_name=target_name,
+                status=CheckStatus.FAIL,
+                duration=report.total_duration,
+                details=f"{len(failed_tools)} gate(s) failed ({len(report.findings)} finding(s))",
+                error_output="\n".join(err_lines),
+            )
+        return CheckResult(
+            check_name="IaC Lint & Security",
+            target_name=target_name,
+            status=CheckStatus.PASS,
+            duration=report.total_duration,
+            details=f"IaC gates passed ({report.inventory.total_files} file(s))",
+        )
 
     def handle(self, command: RunSanityCheckCommand) -> SanityCheckReport:
         """Execute composite sanity check battery.
@@ -555,10 +588,19 @@ class RunSanityCheckHandler:
             SanityCheckReport aggregate.
         """
         start = time.perf_counter()
-        all_results: list[CheckResult] = []
+        skip_set = self._build_skip_set(command)
 
-        for target in command.targets:
-            all_results.extend(self._execute_target_checks(target, command))
+        diagram_results: dict[str, CheckResult] = {}
+        if command.parallelism > 1 and "diagrams" not in skip_set and not command.skip_diagrams:
+            diagram_results = self._audit_all_diagrams_parallel(command)
+
+        if command.parallelism <= 1 or len(command.targets) <= 1:
+            all_results = self._run_targets_sequential(command, diagram_results)
+        else:
+            all_results = self._run_targets_concurrent(command, diagram_results)
+
+        if command.include_iac:
+            all_results.append(self._run_iac_check(command))
 
         total_duration = time.perf_counter() - start
         has_failure = any(r.status == CheckStatus.FAIL for r in all_results)

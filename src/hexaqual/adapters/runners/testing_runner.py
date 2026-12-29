@@ -7,15 +7,21 @@ Notes/Architectural Intent:
 
 from __future__ import annotations
 
+import json
+import os
 import sqlite3
 import subprocess
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
 from coverage import CoverageData
 
 from hexaqual.adapters.code_analysis.coverage import parse_git_diff_hunks
+from hexaqual.adapters.workspace import check_tool_availability
+from hexaqual.domain.testing import MutationEngine
 from hexaqual.ports.testing import TestingRunnerPort
+from hexaqual.utils.mutation_slicing import DEFAULT_GREMLIN_MUTANT_TIMEOUT
 
 __all__ = [
     "SubprocessTestingRunnerAdapter",
@@ -25,16 +31,83 @@ __all__ = [
 class SubprocessTestingRunnerAdapter(TestingRunnerPort):
     """Subprocess and database execution adapter for test diagnostics."""
 
-    def run_mutmut(self, package_dir: Path, reset_cache: bool = False) -> int:
-        """Run mutmut on a specific package directory.
+    def run_mutation_testing(
+        self,
+        package_dir: Path | Sequence[Path],
+        engine: MutationEngine = MutationEngine.GREMLINS,
+        reset_cache: bool = False,
+        workers: int | str | None = None,
+        numprocesses: int | str | None = None,
+        batch_size: int | None = None,
+        report_file: Path | None = None,
+        targets: Sequence[str] | None = None,
+        operators: Sequence[str] | None = None,
+        mutant_timeout: int | None = None,
+        prescan_workers: int | None = None,
+        coverage_timeout: int | None = None,
+    ) -> int:
+        """Run mutation testing on a specific package directory using the specified engine.
 
         Args:
-            package_dir: Package directory path.
-            reset_cache: Whether to remove package .mutmut-cache prior to execution.
+            package_dir: Package directory path or sequence of paths.
+            engine: Mutation engine to use.
+            reset_cache: Whether to clear incremental analysis cache.
+            workers: Number of mutation workers (or 'auto') during mutation phase.
+            numprocesses: Pytest-xdist worker count for baseline test execution.
+            batch_size: Number of gremlins per worker batch.
+            report_file: Path to write the JSON report.
+            targets: Optional explicit relative source file paths to mutate.
+            operators: Optional subset of gremlin mutation operator names.
+            mutant_timeout: Optional per-mutant timeout in seconds.
+            prescan_workers: Optional sharded coverage pre-scan worker count.
+            coverage_timeout: Optional coverage pre-scan timeout in seconds.
 
         Returns:
-            Exit code of mutmut process.
+            Exit code of mutation process.
+
+        Notes/Architectural Intent:
+            Dispatches to engine-specific runners while presenting a uniform mutation
+            execution port contract. Handles sequences of package paths sequentially.
         """
+        if not isinstance(package_dir, Path):
+            exit_code = 0
+            for pkg in package_dir:
+                code = self.run_mutation_testing(
+                    package_dir=pkg,
+                    engine=engine,
+                    reset_cache=reset_cache,
+                    workers=workers,
+                    numprocesses=numprocesses,
+                    batch_size=batch_size,
+                    report_file=report_file,
+                    targets=targets,
+                    operators=operators,
+                    mutant_timeout=mutant_timeout,
+                    prescan_workers=prescan_workers,
+                    coverage_timeout=coverage_timeout,
+                )
+                if code != 0:
+                    exit_code = code
+            return exit_code
+
+        if engine == MutationEngine.GREMLINS or str(engine).lower() == "gremlins":
+            return self._run_gremlins(
+                package_dir=package_dir,
+                reset_cache=reset_cache,
+                workers=workers,
+                numprocesses=numprocesses,
+                batch_size=batch_size,
+                report_file=report_file,
+                targets=targets,
+                operators=operators,
+                mutant_timeout=mutant_timeout,
+                prescan_workers=prescan_workers,
+                coverage_timeout=coverage_timeout,
+            )
+        return self._run_mutmut(package_dir=package_dir, reset_cache=reset_cache)
+
+    def _run_mutmut(self, package_dir: Path, reset_cache: bool = False) -> int:
+        """Execute mutmut runner process."""
         cache_file = package_dir / ".mutmut-cache"
         if reset_cache and cache_file.exists():
             cache_file.unlink()
@@ -43,18 +116,101 @@ class SubprocessTestingRunnerAdapter(TestingRunnerPort):
         res = subprocess.run(cmd, cwd=package_dir)
         return res.returncode
 
-    def read_mutmut_cache(
-        self, cache_file: Path, package_filter: str | None = None
+    def _run_gremlins(
+        self,
+        package_dir: Path,
+        reset_cache: bool = False,
+        workers: int | str | None = None,
+        numprocesses: int | str | None = None,
+        batch_size: int | None = None,
+        report_file: Path | None = None,
+        targets: Sequence[str] | None = None,
+        operators: Sequence[str] | None = None,
+        mutant_timeout: int | None = None,
+        prescan_workers: int | None = None,
+        coverage_timeout: int | None = None,
+    ) -> int:
+        """Execute pytest-gremlins mutation runner in clean PRIVATE coverage mode."""
+        cmd = [
+            "pytest",
+            "--rootdir=.",
+            "-o",
+            "addopts=",
+            "--gremlins",
+        ]
+        if reset_cache:
+            cmd.append("--gremlin-clear-cache")
+        if targets:
+            cmd.append(f"--gremlin-targets={','.join(targets)}")
+        if operators:
+            op_items = [op.strip() for op in operators if op.strip()]
+            if op_items:
+                cmd.append(f"--gremlin-operators={','.join(op_items)}")
+        if workers is not None:
+            cmd.append(f"--gremlin-workers={workers}")
+        else:
+            cmd.append("--gremlin-workers=auto")
+
+        if batch_size is not None and batch_size > 1:
+            cmd.append(f"--gremlin-batch-size={batch_size}")
+            cmd.append("--gremlin-batch")
+
+        eff_prescan = (
+            prescan_workers if prescan_workers is not None else min(4, max(1, os.cpu_count() or 1))
+        )
+        eff_cov_timeout = coverage_timeout if coverage_timeout is not None else 300
+        eff_mutant_timeout = (
+            mutant_timeout if mutant_timeout is not None else DEFAULT_GREMLIN_MUTANT_TIMEOUT
+        )
+        cmd.append(f"--gremlin-prescan-workers={eff_prescan}")
+        cmd.append(f"--gremlin-coverage-timeout={eff_cov_timeout}")
+        cmd.append(f"--gremlin-mutant-timeout={eff_mutant_timeout}")
+        cmd.append("--gremlin-cache")
+        cmd.extend(["-m", "not demo and not e2e and not integration"])
+
+        if numprocesses is not None:
+            cmd.extend(["-n", str(numprocesses)])
+        elif check_tool_availability("xdist")[0]:
+            cmd.extend(["-n", "auto"])
+
+        if report_file is not None:
+            cmd.append(f"--gremlins-html-dir={report_file.parent}")
+        cmd.append("--gremlin-report=json,console")
+
+        if (package_dir / "tests" / "unit").is_dir():
+            cmd.append("tests/unit")
+
+        res = subprocess.run(cmd, cwd=package_dir)
+        return res.returncode
+
+    def read_mutation_records(
+        self,
+        path: Path,
+        engine: MutationEngine = MutationEngine.GREMLINS,
+        package_filter: str | None = None,
     ) -> list[dict[str, Any]]:
-        """Read surviving and timeout mutants from SQLite cache.
+        """Read surviving and timeout mutants from cache database or report.
 
         Args:
-            cache_file: Path to .mutmut-cache file.
+            path: Path to cache file (.mutmut-cache) or report file (JSON).
+            engine: Mutation engine corresponding to the cache or report format.
             package_filter: Optional package name filter.
 
         Returns:
             List of mutant records as raw dictionaries.
+
+        Notes/Architectural Intent:
+            Dispatches to internal parser helpers (_read_gremlins_report or _read_mutmut_cache)
+            to extract normalized mutant dictionaries for triage.
         """
+        if engine == MutationEngine.GREMLINS or str(engine).lower() == "gremlins":
+            return self._read_gremlins_report(path, package_filter=package_filter)
+        return self._read_mutmut_cache(path, package_filter=package_filter)
+
+    def _read_mutmut_cache(
+        self, cache_file: Path, package_filter: str | None = None
+    ) -> list[dict[str, Any]]:
+        """Read surviving and timeout mutants from SQLite cache."""
         if not cache_file.is_file():
             return []
 
@@ -84,6 +240,58 @@ class SubprocessTestingRunnerAdapter(TestingRunnerPort):
             return results
         finally:
             con.close()
+
+    def _read_gremlins_report(
+        self, report_file: Path, package_filter: str | None = None
+    ) -> list[dict[str, Any]]:
+        """Read surviving and timeout mutants from pytest-gremlins JSON report."""
+        if not report_file.is_file():
+            return []
+
+        try:
+            data = json.loads(report_file.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, OSError):
+            return []
+
+        results = data.get("results", [])
+        records: list[dict[str, Any]] = []
+
+        for item in results:
+            status = str(item.get("status", "")).lower()
+            if status not in ("survived", "timeout", "error"):
+                continue
+
+            file_path = str(item.get("file_path", ""))
+            if package_filter and package_filter not in file_path:
+                continue
+
+            line_no = int(item.get("line_number", 1))
+            line_content = ""
+            try:
+                src_path = Path(file_path)
+                if src_path.is_file():
+                    lines = src_path.read_text(encoding="utf-8").splitlines()
+                    if 1 <= line_no <= len(lines):
+                        line_content = lines[line_no - 1]
+            except OSError:
+                line_content = ""
+
+            if not line_content:
+                line_content = str(item.get("description", ""))
+
+            records.append(
+                {
+                    "id": str(item.get("gremlin_id", "unknown")),
+                    "filename": file_path,
+                    "line_number": line_no,
+                    "line": line_content,
+                    "status": status,
+                    "operator": str(item.get("operator", "")),
+                    "description": str(item.get("description", "")),
+                }
+            )
+
+        return records
 
     def get_changed_lines(
         self, repo_root: Path, base_ref: str | None = None
@@ -214,14 +422,14 @@ class SubprocessTestingRunnerAdapter(TestingRunnerPort):
             cur = con.cursor()
             query = """
             WITH ArcCoverage AS (
-                SELECT file_id, from_line, to_line, context_id
+                SELECT file_id, fromno, tono, context_id
                 FROM arc
                 WHERE context_id != (SELECT id FROM context WHERE context = '')
             ),
             UniqueCoverage AS (
-                SELECT file_id, from_line, to_line
+                SELECT file_id, fromno, tono
                 FROM ArcCoverage
-                GROUP BY file_id, from_line, to_line
+                GROUP BY file_id, fromno, tono
                 HAVING COUNT(DISTINCT context_id) = 1
             )
             SELECT DISTINCT
@@ -232,8 +440,8 @@ class SubprocessTestingRunnerAdapter(TestingRunnerPort):
                 FROM ArcCoverage ac
                 JOIN UniqueCoverage uc
                   ON ac.file_id = uc.file_id
-                 AND ac.from_line = uc.from_line
-                 AND ac.to_line = uc.to_line
+                 AND ac.fromno = uc.fromno
+                 AND ac.tono = uc.tono
             )
             AND c.context != ''
             ORDER BY c.context

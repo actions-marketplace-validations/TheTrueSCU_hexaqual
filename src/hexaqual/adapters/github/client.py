@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import shutil
 import subprocess
 from typing import Any
+from urllib.parse import quote, urlparse
 
 import httpx
 
 from hexaqual.domain.github import (
     CheckRunFinding,
+    LabelSpec,
     PrSummary,
     RepoStatus,
     ReviewComment,
@@ -58,8 +61,6 @@ def _parse_github_url(url: str) -> tuple[str, str] | None:
         return (parts[0], parts[1]) if len(parts) == 2 else None
 
     # Handle HTTP/HTTPS/SSH URLs: https://github.com/Owner/Repo, https://token@github.com/Owner/Repo
-    from urllib.parse import urlparse
-
     parsed = urlparse(cleaned)
     if parsed.hostname in ("github.com", "www.github.com", "api.github.com"):
         parts = parsed.path.strip("/").split("/")
@@ -374,6 +375,41 @@ class GitHubHttpAdapter(GitHubApiPort):
             )
         return results
 
+    def resolve_review_thread(self, thread_id: str) -> bool:
+        """Resolve a review discussion thread via GitHub GraphQL mutation.
+
+        Args:
+            thread_id: GitHub GraphQL node ID of the review thread.
+
+        Returns:
+            True if resolved successfully, False otherwise.
+
+        Notes/Architectural Intent:
+            Executes resolveReviewThread GraphQL mutation to unblock branch policies
+            requiring conversation resolution prior to merge.
+        """
+        mutation = """
+        mutation($threadId: ID!) {
+          resolveReviewThread(input: {threadId: $threadId}) {
+            thread {
+              id
+              isResolved
+            }
+          }
+        }
+        """
+        payload = {"query": mutation, "variables": {"threadId": thread_id}}
+        resp = self._client.post("/graphql", json=payload)
+        if resp.status_code != 200:
+            return False
+        data = resp.json()
+        return bool(
+            data.get("data", {})
+            .get("resolveReviewThread", {})
+            .get("thread", {})
+            .get("isResolved", False)
+        )
+
     def get_code_scanning_alerts(
         self,
         ref: str | None = None,
@@ -483,8 +519,6 @@ class GitHubHttpAdapter(GitHubApiPort):
             try:
                 res = subprocess.run(cmd, capture_output=True, text=True, check=False)
                 if res.returncode == 0 and res.stdout.strip():
-                    import json
-
                     return json.loads(res.stdout.strip())
             except (subprocess.SubprocessError, OSError, json.JSONDecodeError):
                 # Fall back to GitHub REST API if local gh CLI execution fails
@@ -511,8 +545,75 @@ class GitHubHttpAdapter(GitHubApiPort):
             for r in data
         ]
 
+    def list_labels(
+        self,
+        owner: str | None = None,
+        repo: str | None = None,
+    ) -> list[LabelSpec]:
+        """List existing labels on the target GitHub repository."""
+        target_owner = owner or self.owner
+        target_repo = repo or self.repo
+        resp = self._client.get(
+            f"/repos/{target_owner}/{target_repo}/labels",
+            params={"per_page": 100},
+        )
+        if resp.status_code != 200:
+            resp.raise_for_status()
+        return [
+            LabelSpec(
+                name=str(item.get("name", "")),
+                color=str(item.get("color", "")).lstrip("#").lower(),
+                description=str(item.get("description") or ""),
+            )
+            for item in resp.json()
+            if item.get("name")
+        ]
+
+    def ensure_label(
+        self,
+        label: LabelSpec,
+        owner: str | None = None,
+        repo: str | None = None,
+    ) -> str:
+        """Create or update a repository label idempotently."""
+        target_owner = owner or self.owner
+        target_repo = repo or self.repo
+        desired_color = label.color.lstrip("#").lower()
+        encoded_name = quote(label.name, safe="")
+        get_resp = self._client.get(f"/repos/{target_owner}/{target_repo}/labels/{encoded_name}")
+        if get_resp.status_code == 200:
+            existing = get_resp.json()
+            existing_color = str(existing.get("color", "")).lstrip("#").lower()
+            existing_desc = str(existing.get("description") or "")
+            if existing_color == desired_color and existing_desc == label.description:
+                return "unchanged"
+            patch_resp = self._client.patch(
+                f"/repos/{target_owner}/{target_repo}/labels/{encoded_name}",
+                json={
+                    "new_name": label.name,
+                    "color": desired_color,
+                    "description": label.description,
+                },
+            )
+            if patch_resp.status_code not in (200, 201):
+                patch_resp.raise_for_status()
+            return "updated"
+
+        create_resp = self._client.post(
+            f"/repos/{target_owner}/{target_repo}/labels",
+            json={
+                "name": label.name,
+                "color": desired_color,
+                "description": label.description,
+            },
+        )
+        if create_resp.status_code not in (200, 201):
+            create_resp.raise_for_status()
+        return "created"
+
 
 __all__ = [
+    "get_current_repo",
     "get_github_token",
     "GitHubHttpAdapter",
 ]

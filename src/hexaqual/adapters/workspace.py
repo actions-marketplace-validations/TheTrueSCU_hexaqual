@@ -10,6 +10,11 @@ Notes/Architectural Intent:
 from __future__ import annotations
 
 import argparse
+import importlib.util
+import logging
+import shutil
+import subprocess
+import sys
 import tomllib
 from collections.abc import Sequence
 from pathlib import Path
@@ -131,7 +136,7 @@ def _find_workspace_member_dirs(root: Path, root_pyproject: Path) -> list[Path]:
                     if p.is_dir() and (p / "pyproject.toml").is_file():
                         found.append(p.resolve())
             return found
-    except (OSError, tomllib.TOMLDecodeError):
+    except (OSError, tomllib.TOMLDecodeError, UnicodeError):
         # Invalid TOML or unreadable workspace configuration
         pass
     return []
@@ -234,7 +239,7 @@ def _is_single_package_root_match(root_dir: Path, target: str) -> bool:
             p_name = data.get("project", {}).get("name", "")
             if p_name in (target, clean_target, target.replace("_", "-")):
                 return True
-        except (OSError, tomllib.TOMLDecodeError):
+        except (OSError, tomllib.TOMLDecodeError, UnicodeError):
             # Invalid pyproject.toml, fallback to directory heuristics
             pass
     mod_dir = get_package_module_dir(root_dir)
@@ -421,7 +426,7 @@ def get_workspace_scripts(repo_root: Path | None = None) -> dict[str, str]:
         data = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
         scripts: dict[str, str] = data.get("project", {}).get("scripts", {})
         return scripts
-    except (OSError, tomllib.TOMLDecodeError):
+    except (OSError, tomllib.TOMLDecodeError, UnicodeError):
         return {}
 
 
@@ -477,7 +482,7 @@ def get_package_dependencies(pkg_dir: Path) -> set[str]:
 
     try:
         data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
-    except (OSError, tomllib.TOMLDecodeError):
+    except (OSError, tomllib.TOMLDecodeError, UnicodeError):
         # Unreadable or invalid TOML
         return set()
 
@@ -535,10 +540,37 @@ def get_downstream_dependents(
     return visited
 
 
+def _resolve_package_file_impact(
+    parts: tuple[str, ...],
+    reverse_graph: dict[str, set[str]],
+    direct_only: bool,
+) -> tuple[bool, set[str]]:
+    """Determine impact of a file change within packages/ subdirectory."""
+    if len(parts) <= 1:
+        return False, set()
+    raw_pkg = parts[1]
+    clean_pkg = "hexastack" if raw_pkg == "hexastack" else raw_pkg.removeprefix("hexastack_")
+
+    if len(parts) == 2 and parts[1] == "pyproject.toml":
+        dependents = set() if direct_only else get_downstream_dependents(clean_pkg, reverse_graph)
+        return False, {clean_pkg, *dependents}
+    if len(parts) > 2:
+        sub_dir = parts[2]
+        if sub_dir in ("src", "pyproject.toml"):
+            dependents = (
+                set() if direct_only else get_downstream_dependents(clean_pkg, reverse_graph)
+            )
+            return False, {clean_pkg, *dependents}
+        if sub_dir == "tests":
+            return False, {clean_pkg}
+    return False, set()
+
+
 def _resolve_file_impact(
     file_str: str,
     root: Path,
     reverse_graph: dict[str, set[str]],
+    direct_only: bool = False,
 ) -> tuple[bool, set[str]]:
     """Determine if a file impacts all packages, or return impacted package set."""
     path = Path(file_str)
@@ -550,30 +582,14 @@ def _resolve_file_impact(
     parts = rel_to_root.parts
     if len(parts) == 1:
         if parts[0] in ("pyproject.toml", "uv.lock", "conftest.py"):
-            return True, set()
+            return (False, set()) if direct_only else (True, set())
         return False, set()
 
     if parts[0] in (".github",):
-        return True, set()
+        return (False, set()) if direct_only else (True, set())
 
-    if parts[0] == "packages" and len(parts) > 1:
-        raw_pkg = parts[1]
-        clean_pkg = "hexastack" if raw_pkg == "hexastack" else raw_pkg.removeprefix("hexastack_")
-
-        if len(parts) == 2 and parts[1] == "pyproject.toml":
-            return False, {
-                clean_pkg,
-                *get_downstream_dependents(clean_pkg, reverse_graph),
-            }
-        if len(parts) > 2:
-            sub_dir = parts[2]
-            if sub_dir in ("src", "pyproject.toml"):
-                return False, {
-                    clean_pkg,
-                    *get_downstream_dependents(clean_pkg, reverse_graph),
-                }
-            if sub_dir == "tests":
-                return False, {clean_pkg}
+    if parts[0] == "packages":
+        return _resolve_package_file_impact(parts, reverse_graph, direct_only)
 
     return False, set()
 
@@ -581,8 +597,19 @@ def _resolve_file_impact(
 def resolve_affected_packages(
     changed_files: list[str],
     repo_root: Path | None = None,
+    direct_only: bool = False,
 ) -> set[str] | None:
-    """Determine the set of affected packages given a list of modified file paths."""
+    """Determine the set of affected packages given a list of modified file paths.
+
+    Args:
+        changed_files: List of modified file paths.
+        repo_root: Optional repository root path.
+        direct_only: Whether to restrict resolution to directly modified package directories,
+            skipping root-level project files and transitive dependents.
+
+    Returns:
+        Set of affected package names, or None if the change impacts the entire workspace.
+    """
     root = repo_root or get_repo_root()
     _, reverse_graph = get_workspace_dependency_graph(root)
 
@@ -591,12 +618,62 @@ def resolve_affected_packages(
 
     affected: set[str] = set()
     for file_str in changed_files:
-        impacts_all, pkgs = _resolve_file_impact(file_str, root, reverse_graph)
+        impacts_all, pkgs = _resolve_file_impact(
+            file_str, root, reverse_graph, direct_only=direct_only
+        )
         if impacts_all:
             return None
         affected.update(pkgs)
 
     return affected
+
+
+def get_git_changed_files(
+    base_ref: str = "origin/main",
+    repo_root: Path | None = None,
+) -> list[str]:
+    """Retrieve list of modified files compared against git base_ref.
+
+    Args:
+        base_ref: Git reference to diff against (defaults to 'origin/main').
+        repo_root: Optional root directory of repository.
+
+    Returns:
+        List of changed file paths relative to repository root.
+
+    Notes/Architectural Intent:
+        Attempts a triple-dot diff against the specified base_ref. If diffing
+        against base_ref fails (e.g. shallow clone in CI or non-existent remote ref),
+        falls back to uncommitted local changes (`git diff --name-only HEAD`).
+    """
+    root = repo_root or get_repo_root()
+    try:
+        res = subprocess.run(
+            ["git", "diff", "--name-only", f"{base_ref}...HEAD"],
+            capture_output=True,
+            text=True,
+            check=True,
+            cwd=str(root),
+        )
+        files = [line.strip() for line in res.stdout.splitlines() if line.strip()]
+        if files:
+            return files
+    except (OSError, subprocess.SubprocessError) as exc:
+        # Fall back to uncommitted local changes if diff against base_ref fails (e.g. shallow clone)
+        logging.getLogger(__name__).debug("git diff %s...HEAD failed: %s", base_ref, exc)
+
+    try:
+        res = subprocess.run(
+            ["git", "diff", "--name-only", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=True,
+            cwd=str(root),
+        )
+        return [line.strip() for line in res.stdout.splitlines() if line.strip()]
+    except Exception:
+        # If git diff fails entirely (e.g. not in a git working tree), return empty list
+        return []
 
 
 def check_tool_availability(
@@ -612,9 +689,6 @@ def check_tool_availability(
     Returns:
         Tuple of (is_available: bool, status_message: str).
     """
-    import importlib.util
-    import shutil
-
     if importlib.util.find_spec(import_name) is None:
         cmd_hint = f" (CLI '{cli_command}')" if cli_command else ""
         return False, f"Python package '{import_name}'{cmd_hint} is not installed."
@@ -640,8 +714,6 @@ def ensure_tool_installed(
     Raises:
         SystemExit: If the required tool is not available in the environment.
     """
-    import sys
-
     is_ok, err = check_tool_availability(import_name, cli_command)
     if not is_ok:
         extra_hint = f" or install 'hexaqual[{extra_name}]'" if extra_name else ""
@@ -678,6 +750,7 @@ __all__ = [
     "get_downstream_dependents",
     "get_example_directories",
     "get_example_directory",
+    "get_git_changed_files",
     "get_package_dependencies",
     "get_package_directories",
     "get_package_directory",
